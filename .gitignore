@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+Backend/.env
+.env
+
+.idea/
+.vscode/
+# ESP8266 WiFi credentials
+ESP/esp8266last/secrets.h
