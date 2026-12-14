@@ -1,15 +1,28 @@
-// Web chi goi Backend qua HTTP, Backend moi noi chuyen voi MQTT Broker
+// ========================================
+// CẤU HÌNH MQTT OVER WEBSOCKET (SSL)
+// Chạy trực tiếp trên GitHub Pages (HTTPS)
+// ========================================
 
+const MQTT_BROKER_URL = "wss://broker.emqx.io:8084/mqtt";
+const TOPIC_TELEMETRY = "iot/nhom6-a73d9c45e1/telemetry";
+const TOPIC_LED_SET = "iot/nhom6-a73d9c45e1/led/set";
+const TOPIC_LED_STATE = "iot/nhom6-a73d9c45e1/led/state";
+
+const STORAGE_KEY = "smart_home_nhom6_history";
+const MAX_HISTORY = 50;
 const MAX_TABLE_ROWS = 20;
 const MAX_CHART_POINTS = 30;
 
 const $ = (id) => document.getElementById(id);
 
+let mqttClient = null;
 let sensorChart = null;
-let historyRecords = [];
+let isControllingLED = false;
+let historyRecords = loadStoredHistory();
+let nextRecordId = historyRecords.length > 0 ? historyRecords[0].id + 1 : 1;
 
 // ========================================
-// 1. TRẠNG THÁI KẾT NỐI BACKEND
+// 1. TRẠNG THÁI KẾT NỐI MQTT
 // ========================================
 
 function updateConnectionStatus(state) {
@@ -23,9 +36,9 @@ function updateConnectionStatus(state) {
 
     const badgeText =
         state === "online"
-            ? "Backend Online"
+            ? "MQTT Online"
             : state === "offline"
-                ? "Backend Offline"
+                ? "MQTT Offline"
                 : "Đang kết nối...";
 
     const sidebarText =
@@ -44,24 +57,127 @@ function updateConnectionStatus(state) {
 }
 
 // ========================================
-// 2. LẤY DỮ LIỆU TỪ BACKEND (GET)
+// 2. KẾT NỐI MQTT BROKER (EMQX WSS)
 // ========================================
 
-async function refreshData() {
-    try {
-        const res = await fetch("/api/history?limit=50");
-        const json = await res.json();
-        if (!json.success) throw new Error(json.error);
+function connectMQTT() {
+    if (typeof mqtt === "undefined") {
+        console.error("Không tải được thư viện mqtt.js");
+        updateConnectionStatus("offline");
+        $("lastUpdate").textContent = "Lỗi tải thư viện MQTT";
+        return;
+    }
 
-        historyRecords = json.data; // moi nhat dung dau
-        if (historyRecords.length > 0) renderLatestSensor(historyRecords[0]);
+    const clientId = "smart-home-web-nhom6-" + Math.random().toString(16).slice(2, 10);
+
+    updateConnectionStatus("connecting");
+
+    mqttClient = mqtt.connect(MQTT_BROKER_URL, {
+        clientId,
+        clean: true,
+        connectTimeout: 8000,
+        reconnectPeriod: 3000
+    });
+
+    mqttClient.on("connect", () => {
+        console.log("MQTT WebSocket connected:", clientId);
+        updateConnectionStatus("online");
+
+        mqttClient.subscribe([TOPIC_TELEMETRY, TOPIC_LED_STATE], { qos: 0 }, (err) => {
+            if (err) {
+                console.error("MQTT subscribe error:", err);
+            } else {
+                console.log("Subscribed:", TOPIC_TELEMETRY, TOPIC_LED_STATE);
+            }
+        });
+    });
+
+    mqttClient.on("reconnect", () => {
+        updateConnectionStatus("connecting");
+    });
+
+    mqttClient.on("offline", () => {
+        updateConnectionStatus("offline");
+    });
+
+    mqttClient.on("close", () => {
+        updateConnectionStatus("offline");
+    });
+
+    mqttClient.on("error", (err) => {
+        console.error("MQTT ERROR:", err);
+        updateConnectionStatus("offline");
+    });
+
+    mqttClient.on("message", (topic, payloadBuffer) => {
+        const payload = payloadBuffer.toString("utf-8").trim();
+
+        if (topic === TOPIC_TELEMETRY) {
+            handleTelemetryMessage(payload);
+        } else if (topic === TOPIC_LED_STATE) {
+            handleLedStateMessage(payload);
+        }
+    });
+}
+
+// ========================================
+// 3. XỬ LÝ DỮ LIỆU CẢM BIẾN & LED TỪ MQTT
+// ========================================
+
+function handleTelemetryMessage(payload) {
+    try {
+        const data = JSON.parse(payload);
+
+        if (data.uart !== true) {
+            return;
+        }
+
+        const temperature = Number(data.temperature);
+        const humidity = Number(data.humidity);
+
+        if (
+            Number.isNaN(temperature) ||
+            Number.isNaN(humidity) ||
+            temperature < -40 ||
+            temperature > 125 ||
+            humidity < 0 ||
+            humidity > 100
+        ) {
+            return;
+        }
+
+        const ledIsOn = parseLedValue(data.led);
+        const nowIso = new Date().toISOString();
+
+        const record = {
+            id: nextRecordId++,
+            temperature,
+            humidity,
+            led: ledIsOn,
+            received_at: nowIso
+        };
+
+        renderLatestSensor(record);
+
+        historyRecords.unshift(record);
+        if (historyRecords.length > MAX_HISTORY) {
+            historyRecords.length = MAX_HISTORY;
+        }
+
+        saveStoredHistory();
         renderHistoryTable();
         renderChart();
-        updateConnectionStatus("online");
     } catch (error) {
-        console.error("GET DATA ERROR:", error);
-        updateConnectionStatus("offline");
+        console.error("TELEMETRY PARSE ERROR:", error);
     }
+}
+
+function handleLedStateMessage(payload) {
+    const ledIsOn = parseLedValue(payload);
+    renderLedStatus(ledIsOn);
+    $("controlMessage").textContent = ledIsOn
+        ? "Đã xác nhận từ thiết bị: Đèn đang BẬT."
+        : "Đã xác nhận từ thiết bị: Đèn đang TẮT.";
 }
 
 function renderLatestSensor(record) {
@@ -81,31 +197,67 @@ function renderLedStatus(ledIsOn) {
 // 4. ĐIỀU KHIỂN LED QUA MQTT
 // ========================================
 
-async function controlLED(state) {
-    const message = $("controlMessage");
-    message.textContent = "Đang gửi lệnh...";
+function controlLED(state) {
+    if (isControllingLED) return;
 
-    try {
-        const res = await fetch("/api/led", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ state })
-        });
-        const json = await res.json();
-        message.textContent = json.success
-            ? `Đã gửi lệnh ${state}. Trạng thái đèn sẽ tự cập nhật.`
-            : json.error;
-    } catch (error) {
-        message.textContent = "Không kết nối được Backend.";
+    const message = $("controlMessage");
+
+    if (!mqttClient || !mqttClient.connected) {
+        message.textContent = "Chưa kết nối được MQTT Broker. Vui lòng đợi kết nối lại.";
+        return;
     }
+
+    isControllingLED = true;
+
+    const onButton = $("turnOnBtn");
+    const offButton = $("turnOffBtn");
+    onButton.disabled = true;
+    offButton.disabled = true;
+
+    const payload = state === "ON" ? "1" : "0";
+    message.textContent = "Đang gửi lệnh đến ESP8266...";
+
+    mqttClient.publish(TOPIC_LED_SET, payload, { qos: 0 }, (err) => {
+        if (err) {
+            console.error("LED PUBLISH ERROR:", err);
+            message.textContent = "Lỗi gửi lệnh MQTT: " + err.message;
+        } else {
+            message.textContent = `Đã gửi lệnh ${state} đến ESP8266. Đang chờ thiết bị xác nhận...`;
+        }
+
+        setTimeout(() => {
+            isControllingLED = false;
+            onButton.disabled = false;
+            offButton.disabled = false;
+        }, 400);
+    });
 }
 
 $("turnOnBtn").addEventListener("click", () => controlLED("ON"));
 $("turnOffBtn").addEventListener("click", () => controlLED("OFF"));
 
 // ========================================
-// 5. BẢNG LỊCH SỬ
+// 5. LỊCH SỬ DỮ LIỆU (LOCAL STORAGE)
 // ========================================
+
+function loadStoredHistory() {
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.slice(0, MAX_HISTORY) : [];
+    } catch {
+        return [];
+    }
+}
+
+function saveStoredHistory() {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(historyRecords));
+    } catch (error) {
+        console.warn("Không thể lưu localStorage:", error);
+    }
+}
 
 function renderHistoryTable() {
     const table = $("historyTable");
@@ -138,6 +290,14 @@ function renderHistoryTable() {
         `;
     }).join("");
 }
+
+$("clearHistory").addEventListener("click", () => {
+    historyRecords = [];
+    nextRecordId = 1;
+    saveStoredHistory();
+    renderHistoryTable();
+    renderChart();
+});
 
 // ========================================
 // 6. BIỂU ĐỒ CẢM BIẾN
@@ -257,8 +417,13 @@ function initializeDashboard() {
     setupNavigation();
     initializeChart();
 
-    refreshData();
-    setInterval(refreshData, 2000);
+    if (historyRecords.length > 0) {
+        renderLatestSensor(historyRecords[0]);
+    }
+    renderHistoryTable();
+    renderChart();
+
+    connectMQTT();
 }
 
 document.addEventListener("DOMContentLoaded", initializeDashboard);
