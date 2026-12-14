@@ -1,6 +1,4 @@
 import os
-from pathlib import Path 
-import os
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
@@ -17,8 +15,7 @@ from mqtt_handler import start_mqtt, control_led
 # FLASK CONFIGURATION
 # ==========================================
 
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "Frontend"
-app = Flask(__name__, static_folder=str(FRONTEND_DIR), static_url_path="")
+app = Flask(__name__)
 CORS(app)
 
 # ==========================================
@@ -27,7 +24,11 @@ CORS(app)
 
 @app.route("/", methods=["GET"])
 def home():
-    return app.send_static_file("index.html")
+    return jsonify({
+        "system": "SMART HOME NHOM 6",
+        "status": "running",
+        "message": "Flask Backend is working"
+    })
 
 
 # ==========================================
