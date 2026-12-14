@@ -7,6 +7,7 @@
     <title>IOT SMART HOME - NHÓM 6</title>
     <link rel="stylesheet" href="style.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.min.js"></script>
 </head>
 <body>
 
@@ -22,9 +23,9 @@
         </div>
 
         <nav>
-            <a href="#dashboard" class="nav-item active">▦ Dashboard</a>
-            <a href="#devices" class="nav-item">▣ Thiết bị</a>
-            <a href="#history" class="nav-item">◷ Lịch sử</a>
+            <a href="#dashboard" class="nav-item active"><span class="nav-icon">▦</span><span class="nav-text">Dashboard</span></a>
+            <a href="#devices" class="nav-item"><span class="nav-icon">▣</span><span class="nav-text">Thiết bị</span></a>
+            <a href="#history" class="nav-item"><span class="nav-icon">◷</span><span class="nav-text">Lịch sử</span></a>
         </nav>
 
         <div class="sidebar-bottom">
@@ -32,10 +33,10 @@
                 <span class="status-dot" id="sidebarDot"></span>
                 <div>
                     <strong id="sidebarStatus">Đang kết nối...</strong>
-                    <small>Flask Backend</small>
+                    <small>MQTT Broker (EMQX)</small>
                 </div>
             </div>
-            <p>IOT SMART HOME SYSTEM v1.0</p>
+            <p>IOT SMART HOME SYSTEM v2.0</p>
         </div>
     </aside>
 
@@ -169,11 +170,11 @@
             <div class="section-heading">
                 <div>
                     <h2>Lịch sử dữ liệu</h2>
-                    <p>Dữ liệu được lưu trữ trong Neon PostgreSQL</p>
+                    <p>Dữ liệu real-time từ MQTT (lưu tạm trên trình duyệt)</p>
                 </div>
 
-                <button class="refresh-button" id="refreshHistory">
-                    ↻ Làm mới
+                <button class="refresh-button" id="clearHistory">
+                    ✕ Xóa lịch sử
                 </button>
             </div>
 

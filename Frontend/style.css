@@ -81,14 +81,22 @@ body {
     gap: 10px;
 }
 
-.nav-item {
-    padding: 14px 16px;
-    border-radius: 9px;
-    text-decoration: none;
-    color: #aab6ce;
-    font-size: 13px;
-    transition: .2s;
-}
+    .nav-item {
+        padding: 14px 16px;
+        border-radius: 9px;
+        text-decoration: none;
+        color: #aab6ce;
+        font-size: 13px;
+        transition: .2s;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+
+    .nav-icon {
+        font-size: 16px;
+        line-height: 1;
+    }
 
 .nav-item:hover,
 .nav-item.active {
@@ -511,12 +519,12 @@ footer {
     }
 
     .logo > div:last-child,
-    .nav-item {
-        font-size: 0;
+    .nav-text {
+        display: none;
     }
 
     .nav-item {
-        text-align: center;
+        justify-content: center;
         padding: 15px 5px;
     }
 

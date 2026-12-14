@@ -26,9 +26,21 @@ unsigned long previousSensorTime = 0;
 const unsigned long SENSOR_INTERVAL = 2000;
 
 bool ledState = false;
+float lastTemperature = 0.0;
+float lastHumidity = 0.0;
+bool hasSensorData = false;
 
 char commandBuffer[32];
 byte commandIndex = 0;
+bool commandOverflow = false;
+
+void sendUARTPacket(float temperature, float humidity, bool led) {
+  espSerial.print(temperature, 1);
+  espSerial.print(",");
+  espSerial.print(humidity, 1);
+  espSerial.print(",");
+  espSerial.println(led ? 1 : 0);
+}
 
 // =====================================
 // 3. GUI DU LIEU CAM BIEN SANG ESP8266
@@ -55,12 +67,11 @@ void sendSensorData() {
 
     // Dinh dang UART:
     // temperature,humidity,ledState
+    lastTemperature = temperature;
+    lastHumidity = humidity;
+    hasSensorData = true;
 
-    espSerial.print(temperature, 1);
-    espSerial.print(",");
-    espSerial.print(humidity, 1);
-    espSerial.print(",");
-    espSerial.println(ledState ? 1 : 0);
+    sendUARTPacket(temperature, humidity, ledState);
 
     // Hien thi tren Serial Monitor Arduino
     Serial.println("========== SENSOR DATA ==========");
@@ -94,6 +105,10 @@ void processCommand(char *command) {
     ledState = true;
     digitalWrite(LED_PIN, HIGH);
 
+    if (hasSensorData) {
+      sendUARTPacket(lastTemperature, lastHumidity, ledState);
+    }
+
     Serial.println("LED ON");
 
   }
@@ -104,6 +119,10 @@ void processCommand(char *command) {
 
     ledState = false;
     digitalWrite(LED_PIN, LOW);
+
+    if (hasSensorData) {
+      sendUARTPacket(lastTemperature, lastHumidity, ledState);
+    }
 
     Serial.println("LED OFF");
 
@@ -129,26 +148,24 @@ void receiveCommand() {
 
     if (c == '\n') {
 
-      commandBuffer[commandIndex] = '\0';
-
-      processCommand(commandBuffer);
+      if (!commandOverflow && commandIndex > 0) {
+        commandBuffer[commandIndex] = '\0';
+        processCommand(commandBuffer);
+      }
 
       commandIndex = 0;
+      commandOverflow = false;
     }
 
     else if (c != '\r') {
 
-      if (commandIndex < sizeof(commandBuffer) - 1) {
-
-        commandBuffer[commandIndex++] = c;
-
-      }
-
-      else {
-
-        // Xoa buffer neu lenh qua dai
-        commandIndex = 0;
-
+      if (!commandOverflow) {
+        if (commandIndex < sizeof(commandBuffer) - 1) {
+          commandBuffer[commandIndex++] = c;
+        } else {
+          // Bo qua den het dong neu lenh qua dai
+          commandOverflow = true;
+        }
       }
     }
   }

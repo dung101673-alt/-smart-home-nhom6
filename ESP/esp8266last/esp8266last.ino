@@ -1,13 +1,13 @@
-#include "secrets.h"
+
 #include <ESP8266WiFi.h>
 #include <SoftwareSerial.h>
 #include <PubSubClient.h>
+#include "secrets.h"
 
 // =============================================
 // 1. WIFI CONFIGURATION
 // =============================================
-
-
+// WIFI_SSID va WIFI_PASSWORD duoc khai bao trong secrets.h
 
 // =============================================
 // 2. MQTT CONFIGURATION
@@ -15,8 +15,6 @@
 
 const char* MQTT_SERVER = "broker.emqx.io";
 const int MQTT_PORT = 1883;
-
-// MQTT Topics - GIU NGUYEN THEO BAO CAO
 
 const char* TOPIC_TELEMETRY =
   "iot/nhom6-a73d9c45e1/telemetry";
@@ -48,25 +46,27 @@ PubSubClient mqttClient(espClient);
 
 char uartBuffer[80];
 byte uartIndex = 0;
+bool uartOverflow = false;
 
 unsigned long lastWifiAttempt = 0;
 unsigned long lastMqttAttempt = 0;
+bool wifiConnectStarted = false;
+bool mqttAttempted = false;
 
-const unsigned long RECONNECT_INTERVAL = 5000;
+const unsigned long WIFI_RECONNECT_INTERVAL = 15000;
+const unsigned long MQTT_RECONNECT_INTERVAL = 5000;
 
 bool lastLedState = false;
+bool ledStateInitialized = false;
 
 // =============================================
 // 6. PUBLISH TELEMETRY JSON
 // =============================================
 
-void publishTelemetry(
-  float temperature,
-  float humidity,
-  int led
-) {
+void publishTelemetry(float temperature, float humidity, int led) {
 
   if (!mqttClient.connected()) {
+    Serial.println("MQTT disconnected - telemetry skipped");
     return;
   }
 
@@ -104,21 +104,23 @@ void publishTelemetry(
 // 7. PUBLISH LED STATE
 // =============================================
 
-void publishLEDState(int led) {
+bool publishLEDState(int led) {
 
   if (!mqttClient.connected()) {
-    return;
+    return false;
   }
 
   const char* state = led ? "1" : "0";
 
-  mqttClient.publish(
+  bool ok = mqttClient.publish(
     TOPIC_LED_STATE,
     state
   );
 
   Serial.print("LED STATE PUBLISHED: ");
-  Serial.println(state);
+  Serial.println(ok ? state : "FAILED");
+
+  return ok;
 }
 
 // =============================================
@@ -172,7 +174,6 @@ void mqttCallback(
     else {
 
       Serial.println("Invalid LED command");
-
     }
   }
 
@@ -191,20 +192,18 @@ void connectWiFi() {
 
   unsigned long now = millis();
 
-  if (now - lastWifiAttempt < RECONNECT_INTERVAL) {
+  if (wifiConnectStarted && (now - lastWifiAttempt < WIFI_RECONNECT_INTERVAL)) {
     return;
   }
 
+  wifiConnectStarted = true;
   lastWifiAttempt = now;
 
+  Serial.println();
   Serial.println("Connecting WiFi...");
 
   WiFi.mode(WIFI_STA);
-
-  WiFi.begin(
-    WIFI_SSID,
-    WIFI_PASSWORD
-  );
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
 // =============================================
@@ -223,15 +222,16 @@ void connectMQTT() {
 
   unsigned long now = millis();
 
-  if (now - lastMqttAttempt < RECONNECT_INTERVAL) {
+  if (mqttAttempted && (now - lastMqttAttempt < MQTT_RECONNECT_INTERVAL)) {
     return;
   }
 
+  mqttAttempted = true;
   lastMqttAttempt = now;
 
   Serial.println("Connecting MQTT...");
 
-  String clientId = "ESP8266-NHOM8-";
+  String clientId = "ESP8266-NHOM6-";
   clientId += String(ESP.getChipId(), HEX);
 
   if (mqttClient.connect(clientId.c_str())) {
@@ -248,7 +248,6 @@ void connectMQTT() {
 
     Serial.print("MQTT connection failed: ");
     Serial.println(mqttClient.state());
-
   }
 }
 
@@ -262,9 +261,6 @@ void processUARTData(char* data) {
   float humidity;
   int led;
 
-  // Format:
-  // temperature,humidity,led
-
   int result = sscanf(
     data,
     "%f,%f,%d",
@@ -274,8 +270,10 @@ void processUARTData(char* data) {
   );
 
   if (result != 3) {
+
     Serial.print("Invalid UART data: ");
     Serial.println(data);
+
     return;
   }
 
@@ -303,19 +301,13 @@ void processUARTData(char* data) {
 
   Serial.println("UART RECEIVE: SUCCESS");
 
-  // Publish telemetry to MQTT
-  publishTelemetry(
-    temperature,
-    humidity,
-    led
-  );
+  publishTelemetry(temperature, humidity, led);
 
-  // Publish LED state when changed
-  if (led != lastLedState) {
-
-    lastLedState = led;
-
-    publishLEDState(led);
+  if (!ledStateInitialized || (bool)led != lastLedState) {
+    if (publishLEDState(led)) {
+      lastLedState = (bool)led;
+      ledStateInitialized = true;
+    }
   }
 
   Serial.println("================================");
@@ -333,27 +325,23 @@ void readArduinoUART() {
 
     if (c == '\n') {
 
-      uartBuffer[uartIndex] = '\0';
-
-      if (uartIndex > 0) {
+      if (!uartOverflow && uartIndex > 0) {
+        uartBuffer[uartIndex] = '\0';
         processUARTData(uartBuffer);
       }
 
       uartIndex = 0;
+      uartOverflow = false;
     }
 
     else if (c != '\r') {
 
-      if (uartIndex < sizeof(uartBuffer) - 1) {
-
-        uartBuffer[uartIndex++] = c;
-
-      }
-
-      else {
-
-        uartIndex = 0;
-
+      if (!uartOverflow) {
+        if (uartIndex < sizeof(uartBuffer) - 1) {
+          uartBuffer[uartIndex++] = c;
+        } else {
+          uartOverflow = true;
+        }
       }
     }
   }
@@ -378,6 +366,7 @@ void setup() {
   Serial.println("================================");
 
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
 
   mqttClient.setServer(
     MQTT_SERVER,
@@ -404,7 +393,6 @@ void loop() {
     connectMQTT();
 
     mqttClient.loop();
-
   }
 
   readArduinoUART();
