@@ -15,7 +15,8 @@ from mqtt_handler import start_mqtt, control_led
 # FLASK CONFIGURATION
 # ==========================================
 
-app = Flask(__name__)
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "Frontend"
+app = Flask(__name__, static_folder=str(FRONTEND_DIR), static_url_path="")
 CORS(app)
 
 # ==========================================
@@ -24,11 +25,7 @@ CORS(app)
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({
-        "system": "SMART HOME NHOM 6",
-        "status": "running",
-        "message": "Flask Backend is working"
-    })
+    return app.send_static_file("index.html")
 
 
 # ==========================================
