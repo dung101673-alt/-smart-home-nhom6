@@ -3,7 +3,7 @@
 // ========================================
 // Sau khi deploy Backend lên Render.com, dán link HTTPS của Render vào đây
 // (ví dụ: "https://smart-home-nhom6-backend.onrender.com")
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:5000";
+const DEFAULT_BACKEND_URL = "https://smart-home-nhom6-djkq.onrender.com";
 
 function resolveApiBaseUrl() {
     const params = new URLSearchParams(window.location.search);

@@ -1,3 +1,4 @@
+import encodings.idna  # noqa: F401 - preload idna codec for werkzeug/gunicorn
 import os
 from pathlib import Path
 from flask import Flask, jsonify, request, send_from_directory
