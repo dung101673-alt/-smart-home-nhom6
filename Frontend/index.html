@@ -7,7 +7,7 @@
     <title>IOT SMART HOME - NHÓM 6</title>
     <link rel="stylesheet" href="style.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/socket.io-client@4/dist/socket.io.min.js"></script>
 </head>
 <body>
 
@@ -33,7 +33,7 @@
                 <span class="status-dot" id="sidebarDot"></span>
                 <div>
                     <strong id="sidebarStatus">Đang kết nối...</strong>
-                    <small>MQTT Broker (EMQX)</small>
+                    <small>Backend + Socket.IO</small>
                 </div>
             </div>
             <p>IOT SMART HOME SYSTEM v2.0</p>
@@ -170,11 +170,11 @@
             <div class="section-heading">
                 <div>
                     <h2>Lịch sử dữ liệu</h2>
-                    <p>Dữ liệu real-time từ MQTT (lưu tạm trên trình duyệt)</p>
+                    <p>Dữ liệu lưu trong Neon PostgreSQL (đồng bộ real-time qua Socket Broadcast)</p>
                 </div>
 
-                <button class="refresh-button" id="clearHistory">
-                    ✕ Xóa lịch sử
+                <button class="refresh-button" id="refreshHistory">
+                    ↻ Làm mới
                 </button>
             </div>
 

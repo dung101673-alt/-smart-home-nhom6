@@ -1,32 +1,72 @@
 // ========================================
-// CẤU HÌNH MQTT OVER WEBSOCKET (SSL)
-// Chạy trực tiếp trên GitHub Pages (HTTPS)
+// CẤU HÌNH ĐỊA CHỈ BACKEND (FLASK + SOCKET.IO)
 // ========================================
+// Sau khi deploy Backend lên Render.com, dán link HTTPS của Render vào đây
+// (ví dụ: "https://smart-home-nhom6-backend.onrender.com")
+const DEFAULT_BACKEND_URL = "http://127.0.0.1:5000";
 
-const MQTT_BROKER_URL = "wss://broker.emqx.io:8084/mqtt";
-const TOPIC_TELEMETRY = "iot/nhom6-a73d9c45e1/telemetry";
-const TOPIC_LED_SET = "iot/nhom6-a73d9c45e1/led/set";
-const TOPIC_LED_STATE = "iot/nhom6-a73d9c45e1/led/state";
+function resolveApiBaseUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const apiParam = params.get("api");
+    if (apiParam) {
+        const cleaned = apiParam.replace(/\/+$/, "");
+        localStorage.setItem("smart_home_api_url", cleaned);
+        return cleaned;
+    }
 
-const STORAGE_KEY = "smart_home_nhom6_history";
-const MAX_HISTORY = 50;
+    const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
+    const isGitHubPages = window.location.hostname.endsWith("github.io");
+
+    // Nếu mở trực tiếp từ Flask Backend (localhost:5000 hoặc Render), dùng luôn origin hiện tại
+    if (isHttp && !isGitHubPages) {
+        return window.location.origin;
+    }
+
+    // Nếu mở từ GitHub Pages hoặc file://, dùng URL đã lưu hoặc DEFAULT_BACKEND_URL
+    return (localStorage.getItem("smart_home_api_url") || DEFAULT_BACKEND_URL).replace(/\/+$/, "");
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
+const MAX_HISTORY_CACHE = 50;
 const MAX_TABLE_ROWS = 20;
 const MAX_CHART_POINTS = 30;
 
 const $ = (id) => document.getElementById(id);
 
-let mqttClient = null;
+let socket = null;
 let sensorChart = null;
 let isControllingLED = false;
-let historyRecords = loadStoredHistory();
-let nextRecordId = historyRecords.length > 0 ? historyRecords[0].id + 1 : 1;
+let historyRecords = [];
 
 // ========================================
-// 1. TRẠNG THÁI KẾT NỐI MQTT
+// 1. GỌI REST API BACKEND
+// ========================================
+
+async function apiRequest(endpoint, options = {}) {
+    const response = await fetch(`${API_BASE_URL}${endpoint}`, options);
+
+    let payload = null;
+    try {
+        payload = await response.json();
+    } catch {
+        payload = null;
+    }
+
+    if (!response.ok) {
+        const errorMessage =
+            (payload && (payload.error || payload.message)) ||
+            `HTTP Error: ${response.status}`;
+        throw new Error(errorMessage);
+    }
+
+    return payload;
+}
+
+// ========================================
+// 2. TRẠNG THÁI KẾT NỐI BACKEND & SOCKET
 // ========================================
 
 function updateConnectionStatus(state) {
-    // state: "online" | "connecting" | "offline"
     const dotClass =
         state === "online"
             ? "status-dot online"
@@ -36,9 +76,9 @@ function updateConnectionStatus(state) {
 
     const badgeText =
         state === "online"
-            ? "MQTT Online"
+            ? "Socket Online"
             : state === "offline"
-                ? "MQTT Offline"
+                ? "Backend Offline"
                 : "Đang kết nối...";
 
     const sidebarText =
@@ -57,133 +97,116 @@ function updateConnectionStatus(state) {
 }
 
 // ========================================
-// 2. KẾT NỐI MQTT BROKER (EMQX WSS)
+// 3. KẾT NỐI SOCKET.IO (SOCKET BROADCAST)
 // ========================================
 
-function connectMQTT() {
-    if (typeof mqtt === "undefined") {
-        console.error("Không tải được thư viện mqtt.js");
-        updateConnectionStatus("offline");
-        $("lastUpdate").textContent = "Lỗi tải thư viện MQTT";
+function connectSocketIO() {
+    if (typeof io === "undefined") {
+        console.error("Không tải được thư viện socket.io-client");
         return;
     }
 
-    const clientId = "smart-home-web-nhom6-" + Math.random().toString(16).slice(2, 10);
-
     updateConnectionStatus("connecting");
 
-    mqttClient = mqtt.connect(MQTT_BROKER_URL, {
-        clientId,
-        clean: true,
-        connectTimeout: 8000,
-        reconnectPeriod: 3000
+    socket = io(API_BASE_URL, {
+        transports: ["websocket", "polling"],
+        reconnection: true,
+        reconnectionDelay: 2000
     });
 
-    mqttClient.on("connect", () => {
-        console.log("MQTT WebSocket connected:", clientId);
+    socket.on("connect", () => {
+        console.log("Socket.IO connected:", socket.id);
         updateConnectionStatus("online");
-
-        mqttClient.subscribe([TOPIC_TELEMETRY, TOPIC_LED_STATE], { qos: 0 }, (err) => {
-            if (err) {
-                console.error("MQTT subscribe error:", err);
-            } else {
-                console.log("Subscribed:", TOPIC_TELEMETRY, TOPIC_LED_STATE);
-            }
-        });
     });
 
-    mqttClient.on("reconnect", () => {
-        updateConnectionStatus("connecting");
-    });
-
-    mqttClient.on("offline", () => {
+    socket.on("disconnect", (reason) => {
+        console.warn("Socket.IO disconnected:", reason);
         updateConnectionStatus("offline");
     });
 
-    mqttClient.on("close", () => {
+    socket.on("connect_error", (err) => {
+        console.error("Socket.IO connect error:", err.message);
         updateConnectionStatus("offline");
     });
 
-    mqttClient.on("error", (err) => {
-        console.error("MQTT ERROR:", err);
-        updateConnectionStatus("offline");
-    });
-
-    mqttClient.on("message", (topic, payloadBuffer) => {
-        const payload = payloadBuffer.toString("utf-8").trim();
-
-        if (topic === TOPIC_TELEMETRY) {
-            handleTelemetryMessage(payload);
-        } else if (topic === TOPIC_LED_STATE) {
-            handleLedStateMessage(payload);
-        }
-    });
-}
-
-// ========================================
-// 3. XỬ LÝ DỮ LIỆU CẢM BIẾN & LED TỪ MQTT
-// ========================================
-
-function handleTelemetryMessage(payload) {
-    try {
-        const data = JSON.parse(payload);
-
-        if (data.uart !== true) {
-            return;
-        }
-
-        const temperature = Number(data.temperature);
-        const humidity = Number(data.humidity);
-
-        if (
-            Number.isNaN(temperature) ||
-            Number.isNaN(humidity) ||
-            temperature < -40 ||
-            temperature > 125 ||
-            humidity < 0 ||
-            humidity > 100
-        ) {
-            return;
-        }
-
-        const ledIsOn = parseLedValue(data.led);
-        const nowIso = new Date().toISOString();
-
-        const record = {
-            id: nextRecordId++,
-            temperature,
-            humidity,
-            led: ledIsOn,
-            received_at: nowIso
-        };
+    // Nhận dữ liệu cảm biến broadcast real-time từ Backend (sau khi lưu DB)
+    socket.on("sensor_update", (record) => {
+        if (!record) return;
 
         renderLatestSensor(record);
 
-        historyRecords.unshift(record);
-        if (historyRecords.length > MAX_HISTORY) {
-            historyRecords.length = MAX_HISTORY;
+        const exists = historyRecords.some((item) => item.id === record.id);
+        if (!exists) {
+            historyRecords.unshift(record);
+            if (historyRecords.length > MAX_HISTORY_CACHE) {
+                historyRecords.length = MAX_HISTORY_CACHE;
+            }
+            renderHistoryTable();
+            renderChart();
+        }
+    });
+
+    // Nhận xác nhận trạng thái LED broadcast real-time từ Backend
+    socket.on("led_state_update", (data) => {
+        if (!data || typeof data.led === "undefined") return;
+        const ledIsOn = parseLedValue(data.led);
+        renderLedStatus(ledIsOn);
+        $("controlMessage").textContent = ledIsOn
+            ? "Socket Broadcast: Đèn đã BẬT."
+            : "Socket Broadcast: Đèn đã TẮT.";
+    });
+}
+
+// ========================================
+// 4. LẤY DỮ LIỆU BAN ĐẦU TỪ POSTGRESQL
+// ========================================
+
+async function loadLatestData() {
+    try {
+        const result = await apiRequest("/api/latest");
+
+        updateConnectionStatus("online");
+
+        if (!result.success || !result.data) {
+            $("lastUpdate").textContent = "Chưa có dữ liệu cảm biến";
+            return null;
         }
 
-        saveStoredHistory();
-        renderHistoryTable();
-        renderChart();
+        renderLatestSensor(result.data);
+        return result.data;
     } catch (error) {
-        console.error("TELEMETRY PARSE ERROR:", error);
+        console.error("LOAD LATEST ERROR:", error);
+        updateConnectionStatus("offline");
+        $("lastUpdate").textContent = "Không kết nối được Backend";
+        return null;
     }
 }
 
-function handleLedStateMessage(payload) {
-    const ledIsOn = parseLedValue(payload);
-    renderLedStatus(ledIsOn);
-    $("controlMessage").textContent = ledIsOn
-        ? "Đã xác nhận từ thiết bị: Đèn đang BẬT."
-        : "Đã xác nhận từ thiết bị: Đèn đang TẮT.";
+async function loadHistoryAndChart() {
+    const table = $("historyTable");
+
+    try {
+        const result = await apiRequest(`/api/history?limit=${MAX_CHART_POINTS}`);
+        historyRecords = Array.isArray(result.data) ? result.data : [];
+
+        renderHistoryTable();
+        renderChart();
+    } catch (error) {
+        console.error("LOAD HISTORY ERROR:", error);
+        table.innerHTML = `
+            <tr>
+                <td colspan="5" class="empty-message">
+                    Không thể tải lịch sử từ Backend
+                </td>
+            </tr>
+        `;
+    }
 }
 
 function renderLatestSensor(record) {
     $("temperature").textContent = Number(record.temperature).toFixed(1);
     $("humidity").textContent = Number(record.humidity).toFixed(1);
-    renderLedStatus(record.led);
+    renderLedStatus(parseLedValue(record.led));
     $("lastUpdate").textContent = "Cập nhật: " + formatDate(record.received_at);
 }
 
@@ -194,70 +217,55 @@ function renderLedStatus(ledIsOn) {
 }
 
 // ========================================
-// 4. ĐIỀU KHIỂN LED QUA MQTT
+// 5. ĐIỀU KHIỂN LED (HTTP POST -> BACKEND -> MQTT)
 // ========================================
 
-function controlLED(state) {
+async function controlLED(state) {
     if (isControllingLED) return;
-
-    const message = $("controlMessage");
-
-    if (!mqttClient || !mqttClient.connected) {
-        message.textContent = "Chưa kết nối được MQTT Broker. Vui lòng đợi kết nối lại.";
-        return;
-    }
 
     isControllingLED = true;
 
     const onButton = $("turnOnBtn");
     const offButton = $("turnOffBtn");
+    const message = $("controlMessage");
+
     onButton.disabled = true;
     offButton.disabled = true;
+    message.textContent = "Đang gửi lệnh tới Backend...";
 
-    const payload = state === "ON" ? "1" : "0";
-    message.textContent = "Đang gửi lệnh đến ESP8266...";
+    try {
+        const result = await apiRequest("/api/led", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ state })
+        });
 
-    mqttClient.publish(TOPIC_LED_SET, payload, { qos: 0 }, (err) => {
-        if (err) {
-            console.error("LED PUBLISH ERROR:", err);
-            message.textContent = "Lỗi gửi lệnh MQTT: " + err.message;
-        } else {
-            message.textContent = `Đã gửi lệnh ${state} đến ESP8266. Đang chờ thiết bị xác nhận...`;
+        if (!result.success) {
+            throw new Error(result.error || result.message || "Không gửi được lệnh");
         }
 
+        message.textContent = `Đã gửi lệnh ${state} qua Backend. Đang chờ xác nhận từ ESP8266...`;
+    } catch (error) {
+        console.error("LED CONTROL ERROR:", error);
+        message.textContent = "Lỗi điều khiển LED: " + error.message;
+    } finally {
         setTimeout(() => {
             isControllingLED = false;
             onButton.disabled = false;
             offButton.disabled = false;
         }, 400);
-    });
+    }
 }
 
 $("turnOnBtn").addEventListener("click", () => controlLED("ON"));
 $("turnOffBtn").addEventListener("click", () => controlLED("OFF"));
+$("refreshHistory").addEventListener("click", loadHistoryAndChart);
 
 // ========================================
-// 5. LỊCH SỬ DỮ LIỆU (LOCAL STORAGE)
+// 6. HIỂN THỊ BẢNG LỊCH SỬ & BIỂU ĐỒ
 // ========================================
-
-function loadStoredHistory() {
-    try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return [];
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.slice(0, MAX_HISTORY) : [];
-    } catch {
-        return [];
-    }
-}
-
-function saveStoredHistory() {
-    try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(historyRecords));
-    } catch (error) {
-        console.warn("Không thể lưu localStorage:", error);
-    }
-}
 
 function renderHistoryTable() {
     const table = $("historyTable");
@@ -267,7 +275,7 @@ function renderHistoryTable() {
         table.innerHTML = `
             <tr>
                 <td colspan="5" class="empty-message">
-                    Đang chờ dữ liệu cảm biến từ ESP8266...
+                    Chưa có dữ liệu lịch sử
                 </td>
             </tr>
         `;
@@ -290,18 +298,6 @@ function renderHistoryTable() {
         `;
     }).join("");
 }
-
-$("clearHistory").addEventListener("click", () => {
-    historyRecords = [];
-    nextRecordId = 1;
-    saveStoredHistory();
-    renderHistoryTable();
-    renderChart();
-});
-
-// ========================================
-// 6. BIỂU ĐỒ CẢM BIẾN
-// ========================================
 
 function initializeChart() {
     const ctx = $("sensorChart").getContext("2d");
@@ -413,17 +409,16 @@ function setupNavigation() {
 // 8. KHỞI ĐỘNG WEBSITE
 // ========================================
 
-function initializeDashboard() {
+async function initializeDashboard() {
     setupNavigation();
     initializeChart();
 
-    if (historyRecords.length > 0) {
-        renderLatestSensor(historyRecords[0]);
-    }
-    renderHistoryTable();
-    renderChart();
+    await Promise.allSettled([
+        loadLatestData(),
+        loadHistoryAndChart()
+    ]);
 
-    connectMQTT();
+    connectSocketIO();
 }
 
 document.addEventListener("DOMContentLoaded", initializeDashboard);

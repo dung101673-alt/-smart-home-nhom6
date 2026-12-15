@@ -1,34 +1,93 @@
 import os
-from flask import Flask, jsonify, request
+from pathlib import Path
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
+from flask_socketio import SocketIO
 
 from database import (
     init_database,
     get_latest_data,
-    get_connection
+    get_history_data
 )
 
-from mqtt_handler import start_mqtt, control_led
+from mqtt_handler import (
+    start_mqtt,
+    control_led,
+    is_mqtt_connected,
+    set_telemetry_callback,
+    set_led_state_callback
+)
 
 
 # ==========================================
-# FLASK CONFIGURATION
+# FLASK & SOCKET.IO CONFIGURATION
 # ==========================================
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "Frontend"
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, resources={r"/*": {"origins": "*"}})
+
+socketio = SocketIO(
+    app,
+    cors_allowed_origins="*",
+    async_mode="threading"
+)
+
 
 # ==========================================
-# API 1: KIEM TRA BACKEND
+# SOCKET BROADCAST CALLBACKS (MQTT -> CLIENTS)
+# ==========================================
+
+def broadcast_sensor_update(record):
+    socketio.emit("sensor_update", record)
+
+
+def broadcast_led_state(led_state):
+    socketio.emit("led_state_update", {"led": bool(led_state)})
+
+
+set_telemetry_callback(broadcast_sensor_update)
+set_led_state_callback(broadcast_led_state)
+
+
+# ==========================================
+# PHUC VU FRONTEND (HTTP GET -> index.html)
 # ==========================================
 
 @app.route("/", methods=["GET"])
-def home():
+def serve_index():
+    if (FRONTEND_DIR / "index.html").exists():
+        return send_from_directory(FRONTEND_DIR, "index.html")
     return jsonify({
         "system": "SMART HOME NHOM 6",
         "status": "running",
-        "message": "Flask Backend is working"
+        "message": "Flask Backend + Socket.IO is working"
     })
+
+
+@app.route("/style.css", methods=["GET"])
+def serve_css():
+    return send_from_directory(FRONTEND_DIR, "style.css")
+
+
+@app.route("/script.js", methods=["GET"])
+def serve_js():
+    return send_from_directory(FRONTEND_DIR, "script.js")
+
+
+# ==========================================
+# API 1: KIEM TRA TRANG THAI BACKEND
+# ==========================================
+
+@app.route("/api/health", methods=["GET"])
+def health_check():
+    return jsonify({
+        "success": True,
+        "system": "SMART HOME NHOM 6",
+        "status": "running",
+        "mqtt_connected": is_mqtt_connected()
+    }), 200
 
 
 # ==========================================
@@ -53,9 +112,10 @@ def latest_data():
         }), 200
 
     except Exception as error:
+        print("API /api/latest ERROR:", error)
         return jsonify({
             "success": False,
-            "error": str(error)
+            "error": "Khong the doc du lieu moi nhat tu Database"
         }), 500
 
 
@@ -74,32 +134,7 @@ def history_data():
                 "error": "Limit phai tu 1 den 1000"
             }), 400
 
-        conn = get_connection()
-
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, temperature, humidity, led, received_at
-                    FROM sensor_data
-                    ORDER BY received_at DESC, id DESC
-                    LIMIT %s;
-                """, (limit,))
-
-                rows = cursor.fetchall()
-
-            records = []
-
-            for row in rows:
-                records.append({
-                    "id": row[0],
-                    "temperature": row[1],
-                    "humidity": row[2],
-                    "led": row[3],
-                    "received_at": row[4].isoformat()
-                })
-
-        finally:
-            conn.close()
+        records = get_history_data(limit=limit)
 
         return jsonify({
             "success": True,
@@ -108,15 +143,30 @@ def history_data():
         }), 200
 
     except Exception as error:
+        print("API /api/history ERROR:", error)
         return jsonify({
             "success": False,
-            "error": str(error)
+            "error": "Khong the doc lich su tu Database"
         }), 500
 
 
 # ==========================================
 # API 4: DIEU KHIEN LED
 # ==========================================
+
+def _parse_led_request_state(state):
+    if isinstance(state, bool):
+        return state
+    if isinstance(state, int) and state in (0, 1):
+        return bool(state)
+    if isinstance(state, str):
+        value = state.strip().lower()
+        if value in ("on", "1", "true"):
+            return True
+        if value in ("off", "0", "false"):
+            return False
+    return None
+
 
 @app.route("/api/led", methods=["POST"])
 def led_control():
@@ -129,31 +179,11 @@ def led_control():
                 "error": "Thieu truong state"
             }), 400
 
-        state = data["state"]
-
-        if isinstance(state, bool):
-            led_state = state
-
-        elif state in (0, 1):
-            led_state = bool(state)
-
-        elif isinstance(state, str):
-            value = state.strip().lower()
-
-            if value in ("on", "1"):
-                led_state = True
-            elif value in ("off", "0"):
-                led_state = False
-            else:
-                return jsonify({
-                    "success": False,
-                    "error": "State chi nhan ON/OFF hoac 1/0"
-                }), 400
-
-        else:
+        led_state = _parse_led_request_state(data["state"])
+        if led_state is None:
             return jsonify({
                 "success": False,
-                "error": "State khong hop le"
+                "error": "State chi nhan ON/OFF hoac 1/0"
             }), 400
 
         result = control_led(led_state)
@@ -161,7 +191,7 @@ def led_control():
         if not result:
             return jsonify({
                 "success": False,
-                "error": "Khong gui duoc lenh MQTT"
+                "error": "Khong gui duoc lenh MQTT (Broker chua ket noi)"
             }), 503
 
         return jsonify({
@@ -171,33 +201,78 @@ def led_control():
         }), 200
 
     except Exception as error:
+        print("API /api/led ERROR:", error)
         return jsonify({
             "success": False,
-            "error": str(error)
+            "error": "Loi he thong khi dieu khien LED"
         }), 500
+
+
+# ==========================================
+# SOCKET.IO EVENTS (CLIENT <-> SERVER)
+# ==========================================
+
+@socketio.on("connect")
+def handle_socket_connect():
+    print("Socket.IO client connected:", request.sid)
+    try:
+        latest = get_latest_data()
+        if latest is not None:
+            socketio.emit("sensor_update", latest, to=request.sid)
+    except Exception as error:
+        print("Socket connect initial fetch error:", error)
+
+
+@socketio.on("disconnect")
+def handle_socket_disconnect():
+    print("Socket.IO client disconnected:", request.sid)
+
+
+@socketio.on("control_led")
+def handle_socket_control_led(data):
+    if not isinstance(data, dict) or "state" not in data:
+        return {"success": False, "error": "Thieu truong state"}
+
+    led_state = _parse_led_request_state(data["state"])
+    if led_state is None:
+        return {"success": False, "error": "State khong hop le"}
+
+    ok = control_led(led_state)
+    return {
+        "success": ok,
+        "requested_state": "ON" if led_state else "OFF"
+    }
 
 
 # ==========================================
 # KHOI DONG DATABASE VA MQTT
 # ==========================================
 
+_services_initialized = False
+
+
 def initialize_services():
+    global _services_initialized
+    if _services_initialized:
+        return
+
     print("===================================")
     print("       SMART HOME NHOM 6")
     print("===================================")
 
-    # 1. Khoi tao Database
-    print("Initializing Database...")
-    init_database()
+    try:
+        print("Initializing Database...")
+        init_database()
+    except Exception as error:
+        print("DATABASE INIT WARNING:", error)
 
-    # 2. Khoi dong MQTT
     print("Starting MQTT...")
     start_mqtt()
 
+    _services_initialized = True
     print("Backend services initialized!")
 
 
-# Chay khi module duoc nap boi Python hoac Gunicorn
 initialize_services()
 
 
@@ -206,13 +281,12 @@ initialize_services()
 # ==========================================
 
 if __name__ == "__main__":
-
-    print("Starting Flask Backend...")
-
+    print("Starting Flask + Socket.IO Backend...")
     port = int(os.environ.get("PORT", 5000))
-
-    app.run(
+    socketio.run(
+        app,
         host="0.0.0.0",
         port=port,
-        debug=False
+        debug=False,
+        allow_unsafe_werkzeug=True
     )

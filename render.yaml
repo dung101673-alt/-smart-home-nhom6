@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: smart-home-nhom6-backend
+    runtime: python
+    rootDir: Backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --worker-class gthread --workers 1 --threads 8 --bind 0.0.0.0:$PORT app:app
+    envVars:
+      - key: DATABASE_URL
+        sync: false

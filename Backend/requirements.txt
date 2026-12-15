@@ -1,5 +1,7 @@
 Flask
 flask-cors
+flask-socketio
+simple-websocket
 psycopg2-binary
 python-dotenv
 paho-mqtt
