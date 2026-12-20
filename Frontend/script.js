@@ -1,8 +1,3 @@
-// ========================================
-// CẤU HÌNH ĐỊA CHỈ BACKEND (FLASK + SOCKET.IO)
-// ========================================
-// Sau khi deploy Backend lên Render.com, dán link HTTPS của Render vào đây
-// (ví dụ: "https://smart-home-nhom6-backend.onrender.com")
 const DEFAULT_BACKEND_URL = "https://smart-home-nhom6-djkq.onrender.com";
 
 function resolveApiBaseUrl() {
@@ -10,415 +5,464 @@ function resolveApiBaseUrl() {
     const apiParam = params.get("api");
     if (apiParam) {
         const cleaned = apiParam.replace(/\/+$/, "");
-        localStorage.setItem("smart_home_api_url", cleaned);
+        localStorage.setItem("smart_garden_api_url", cleaned);
         return cleaned;
     }
-
     const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
     const isGitHubPages = window.location.hostname.endsWith("github.io");
-
-    // Nếu mở trực tiếp từ Flask Backend (localhost:5000 hoặc Render), dùng luôn origin hiện tại
     if (isHttp && !isGitHubPages) {
-        return window.location.origin;
+        return "";
     }
-
-    // Nếu mở từ GitHub Pages hoặc file://, dùng URL đã lưu hoặc DEFAULT_BACKEND_URL
-    return (localStorage.getItem("smart_home_api_url") || DEFAULT_BACKEND_URL).replace(/\/+$/, "");
+    return (localStorage.getItem("smart_garden_api_url") || DEFAULT_BACKEND_URL).replace(/\/+$/, "");
 }
 
 const API_BASE_URL = resolveApiBaseUrl();
-const MAX_HISTORY_CACHE = 50;
-const MAX_TABLE_ROWS = 20;
-const MAX_CHART_POINTS = 30;
-
 const $ = (id) => document.getElementById(id);
 
+let currentUser = null;
+let devices = [];
+let currentDeviceId = null;
 let socket = null;
-let sensorChart = null;
-let isControllingLED = false;
-let historyRecords = [];
+let soilChart = null;
+let readingsCache = [];
 
-// ========================================
-// 1. GỌI REST API BACKEND
-// ========================================
+// ============================================================
+// 1. API HELPER (GUI KEM SESSION COOKIE)
+// ============================================================
 
-async function apiRequest(endpoint, options = {}) {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, options);
+async function api(url, options = {}) {
+    const res = await fetch(`${API_BASE_URL}${url}`, {
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+}
 
-    let payload = null;
+// ============================================================
+// 2. DANG NHAP / DANG XUAT (NV6)
+// ============================================================
+
+async function checkSession() {
     try {
-        payload = await response.json();
+        const res = await api("/api/me");
+        if (res.success && res.user) {
+            onLoggedIn(res.user);
+        } else {
+            showLogin();
+        }
     } catch {
-        payload = null;
+        showLogin();
     }
-
-    if (!response.ok) {
-        const errorMessage =
-            (payload && (payload.error || payload.message)) ||
-            `HTTP Error: ${response.status}`;
-        throw new Error(errorMessage);
-    }
-
-    return payload;
 }
 
-// ========================================
-// 2. TRẠNG THÁI KẾT NỐI BACKEND & SOCKET
-// ========================================
-
-function updateConnectionStatus(state) {
-    const dotClass =
-        state === "online"
-            ? "status-dot online"
-            : state === "offline"
-                ? "status-dot offline"
-                : "status-dot";
-
-    const badgeText =
-        state === "online"
-            ? "Socket Online"
-            : state === "offline"
-                ? "Backend Offline"
-                : "Đang kết nối...";
-
-    const sidebarText =
-        state === "online"
-            ? "Đã kết nối"
-            : state === "offline"
-                ? "Mất kết nối"
-                : "Đang kết nối...";
-
-    $("sidebarDot").className = dotClass;
-    $("connectionBadge").innerHTML = `
-        <span class="${dotClass}"></span>
-        ${badgeText}
-    `;
-    $("sidebarStatus").textContent = sidebarText;
+function showLogin() {
+    currentUser = null;
+    if (socket) {
+        socket.disconnect();
+        socket = null;
+    }
+    $("loginView").classList.remove("hidden");
+    $("appView").classList.add("hidden");
 }
 
-// ========================================
-// 3. KẾT NỐI SOCKET.IO (SOCKET BROADCAST)
-// ========================================
+async function onLoggedIn(user) {
+    currentUser = user;
+    $("loginView").classList.add("hidden");
+    $("appView").classList.remove("hidden");
+    $("userBadge").textContent = `${user.username} (${user.role})`;
 
-function connectSocketIO() {
-    if (typeof io === "undefined") {
-        console.error("Không tải được thư viện socket.io-client");
+    if (user.role === "admin") {
+        $("adminSection").classList.remove("hidden");
+        loadUsers();
+    } else {
+        $("adminSection").classList.add("hidden");
+    }
+
+    initChart();
+    await loadDevices();
+    connectSocket();
+}
+
+$("loginForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("loginError").textContent = "";
+    try {
+        const res = await api("/api/login", {
+            method: "POST",
+            body: JSON.stringify({
+                username: $("loginUsername").value.trim(),
+                password: $("loginPassword").value
+            })
+        });
+        onLoggedIn(res.user);
+    } catch (err) {
+        $("loginError").textContent = err.message;
+    }
+});
+
+$("logoutBtn").addEventListener("click", async () => {
+    await api("/api/logout", { method: "POST" }).catch(() => {});
+    showLogin();
+});
+
+// ============================================================
+// 3. DANH SACH THIET BI & DU LIEU (NV1, NV8, NV10)
+// ============================================================
+
+async function loadDevices() {
+    const res = await api("/api/devices");
+    devices = res.data || [];
+
+    const sel = $("deviceSelect");
+    sel.innerHTML = devices.map((d) =>
+        `<option value="${escapeHtml(d.device_id)}">${escapeHtml(d.name)} (${escapeHtml(d.device_id)})</option>`
+    ).join("");
+
+    if (devices.length > 0) {
+        if (!currentDeviceId || !devices.some((d) => d.device_id === currentDeviceId)) {
+            currentDeviceId = devices[0].device_id;
+        }
+        sel.value = currentDeviceId;
+        await refreshCurrentDevice();
+    }
+}
+
+async function refreshCurrentDevice() {
+    if (!currentDeviceId) return;
+    hideWarning();
+
+    const [latestRes, statsRes, cmdRes] = await Promise.all([
+        api(`/api/devices/${currentDeviceId}/latest`),
+        api(`/api/devices/${currentDeviceId}/readings?range=${$("rangeSelect").value}&limit=60`),
+        api(`/api/devices/${currentDeviceId}/commands`)
+    ]);
+
+    renderDeviceMeta(latestRes.device);
+    if (latestRes.reading) {
+        renderSoil(latestRes.reading.soil_moisture, latestRes.reading.recorded_at);
+    } else {
+        $("soilValue").textContent = "--";
+        $("soilBar").style.width = "0%";
+        $("lastUpdate").textContent = "Chưa có dữ liệu";
+    }
+
+    readingsCache = statsRes.data || [];
+    renderStats(statsRes.stats);
+    renderChart();
+    renderReadingsTable();
+    renderCommandsTable(cmdRes.data || []);
+}
+
+$("deviceSelect").addEventListener("change", () => {
+    currentDeviceId = $("deviceSelect").value;
+    refreshCurrentDevice();
+});
+
+$("rangeSelect").addEventListener("change", refreshCurrentDevice);
+$("refreshStatsBtn").addEventListener("click", refreshCurrentDevice);
+
+function renderDeviceMeta(device) {
+    if (!device) return;
+    const isOnline = device.status === "online";
+    $("deviceStatusBadge").textContent = isOnline ? "Online" : "Offline";
+    $("deviceStatusBadge").className = `badge ${isOnline ? "online" : "offline"}`;
+    renderPumpBadge(Boolean(device.pump_state));
+}
+
+function renderSoil(value, recordedAt) {
+    const num = Number(value);
+    $("soilValue").textContent = num.toFixed(1);
+    $("soilBar").style.width = `${Math.max(0, Math.min(100, num))}%`;
+    $("lastUpdate").textContent = "Cập nhật: " + formatDate(recordedAt);
+
+    let desc = "Độ ẩm đất bình thường";
+    if (num < 30) desc = "Đất khô — nên bật máy bơm tưới cây";
+    else if (num > 75) desc = "Đất rất ẩm — không cần tưới thêm";
+    $("soilStatusText").textContent = desc;
+}
+
+function renderPumpBadge(isOn) {
+    $("pumpBadge").textContent = isOn ? "ĐANG CHẠY" : "ĐANG TẮT";
+    $("pumpBadge").className = `badge ${isOn ? "on" : "off"}`;
+}
+
+function renderStats(stats) {
+    if (!stats) return;
+    $("statMin").textContent = stats.min !== null ? `${stats.min}%` : "--";
+    $("statAvg").textContent = stats.avg !== null ? `${stats.avg}%` : "--";
+    $("statMax").textContent = stats.max !== null ? `${stats.max}%` : "--";
+    $("statCount").textContent = stats.count ?? 0;
+}
+
+function renderReadingsTable() {
+    const tbody = $("readingsTable");
+    const rows = readingsCache.slice(0, 15);
+    if (rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="3" class="muted">Chưa có dữ liệu trong khoảng thời gian này</td></tr>`;
         return;
     }
-
-    updateConnectionStatus("connecting");
-
-    socket = io(API_BASE_URL, {
-        transports: ["websocket", "polling"],
-        reconnection: true,
-        reconnectionDelay: 2000
-    });
-
-    socket.on("connect", () => {
-        console.log("Socket.IO connected:", socket.id);
-        updateConnectionStatus("online");
-    });
-
-    socket.on("disconnect", (reason) => {
-        console.warn("Socket.IO disconnected:", reason);
-        updateConnectionStatus("offline");
-    });
-
-    socket.on("connect_error", (err) => {
-        console.error("Socket.IO connect error:", err.message);
-        updateConnectionStatus("offline");
-    });
-
-    // Nhận dữ liệu cảm biến broadcast real-time từ Backend (sau khi lưu DB)
-    socket.on("sensor_update", (record) => {
-        if (!record) return;
-
-        renderLatestSensor(record);
-
-        const exists = historyRecords.some((item) => item.id === record.id);
-        if (!exists) {
-            historyRecords.unshift(record);
-            if (historyRecords.length > MAX_HISTORY_CACHE) {
-                historyRecords.length = MAX_HISTORY_CACHE;
-            }
-            renderHistoryTable();
-            renderChart();
-        }
-    });
-
-    // Nhận xác nhận trạng thái LED broadcast real-time từ Backend
-    socket.on("led_state_update", (data) => {
-        if (!data || typeof data.led === "undefined") return;
-        const ledIsOn = parseLedValue(data.led);
-        renderLedStatus(ledIsOn);
-        $("controlMessage").textContent = ledIsOn
-            ? "Socket Broadcast: Đèn đã BẬT."
-            : "Socket Broadcast: Đèn đã TẮT.";
-    });
+    tbody.innerHTML = rows.map((r) => `
+        <tr>
+            <td>${r.id}</td>
+            <td><strong>${Number(r.soil_moisture).toFixed(1)}%</strong></td>
+            <td>${formatDate(r.recorded_at)}</td>
+        </tr>
+    `).join("");
 }
 
-// ========================================
-// 4. LẤY DỮ LIỆU BAN ĐẦU TỪ POSTGRESQL
-// ========================================
-
-async function loadLatestData() {
-    try {
-        const result = await apiRequest("/api/latest");
-
-        updateConnectionStatus("online");
-
-        if (!result.success || !result.data) {
-            $("lastUpdate").textContent = "Chưa có dữ liệu cảm biến";
-            return null;
-        }
-
-        renderLatestSensor(result.data);
-        return result.data;
-    } catch (error) {
-        console.error("LOAD LATEST ERROR:", error);
-        updateConnectionStatus("offline");
-        $("lastUpdate").textContent = "Không kết nối được Backend";
-        return null;
+function renderCommandsTable(cmds) {
+    const tbody = $("commandsTable");
+    if (!cmds.length) {
+        tbody.innerHTML = `<tr><td colspan="4" class="muted">Chưa có lệnh điều khiển nào</td></tr>`;
+        return;
     }
+    tbody.innerHTML = cmds.map((c) => `
+        <tr>
+            <td><code>${escapeHtml(c.cmd_id)}</code></td>
+            <td>${escapeHtml(c.username)}</td>
+            <td>${c.state ? "BẬT" : "TẮT"}</td>
+            <td>${escapeHtml(c.status)}</td>
+        </tr>
+    `).join("");
 }
 
-async function loadHistoryAndChart() {
-    const table = $("historyTable");
+// ============================================================
+// 4. DIEU KHIEN MAY BOM (NV9 - CO PHAN HOI & TIMEOUT 5S)
+// ============================================================
+
+async function sendPump(state) {
+    if (!currentDeviceId) return;
+    $("pumpOnBtn").disabled = true;
+    $("pumpOffBtn").disabled = true;
+    $("pumpMessage").textContent = `Đang gửi lệnh ${state ? "BẬT" : "TẮT"} máy bơm (chờ xác nhận 5s)...`;
 
     try {
-        const result = await apiRequest(`/api/history?limit=${MAX_CHART_POINTS}`);
-        historyRecords = Array.isArray(result.data) ? result.data : [];
-
-        renderHistoryTable();
-        renderChart();
-    } catch (error) {
-        console.error("LOAD HISTORY ERROR:", error);
-        table.innerHTML = `
-            <tr>
-                <td colspan="5" class="empty-message">
-                    Không thể tải lịch sử từ Backend
-                </td>
-            </tr>
-        `;
-    }
-}
-
-function renderLatestSensor(record) {
-    $("temperature").textContent = Number(record.temperature).toFixed(1);
-    $("humidity").textContent = Number(record.humidity).toFixed(1);
-    renderLedStatus(parseLedValue(record.led));
-    $("lastUpdate").textContent = "Cập nhật: " + formatDate(record.received_at);
-}
-
-function renderLedStatus(ledIsOn) {
-    $("ledStatus").textContent = ledIsOn ? "ON" : "OFF";
-    $("ledStatus").style.color = ledIsOn ? "#16a34a" : "#dc2626";
-    $("ledDescription").textContent = ledIsOn ? "Đèn đang bật" : "Đèn đang tắt";
-}
-
-// ========================================
-// 5. ĐIỀU KHIỂN LED (HTTP POST -> BACKEND -> MQTT)
-// ========================================
-
-async function controlLED(state) {
-    if (isControllingLED) return;
-
-    isControllingLED = true;
-
-    const onButton = $("turnOnBtn");
-    const offButton = $("turnOffBtn");
-    const message = $("controlMessage");
-
-    onButton.disabled = true;
-    offButton.disabled = true;
-    message.textContent = "Đang gửi lệnh tới Backend...";
-
-    try {
-        const result = await apiRequest("/api/led", {
+        const res = await api(`/api/devices/${currentDeviceId}/pump`, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ state })
+            body: JSON.stringify({ state: state ? 1 : 0 })
         });
-
-        if (!result.success) {
-            throw new Error(result.error || result.message || "Không gửi được lệnh");
-        }
-
-        message.textContent = `Đã gửi lệnh ${state} qua Backend. Đang chờ xác nhận từ ESP8266...`;
-    } catch (error) {
-        console.error("LED CONTROL ERROR:", error);
-        message.textContent = "Lỗi điều khiển LED: " + error.message;
+        $("pumpMessage").textContent = `Đã gửi lệnh ${res.cmd_id}. Đang chờ Arduino phản hồi...`;
+    } catch (err) {
+        $("pumpMessage").textContent = "Lỗi: " + err.message;
     } finally {
         setTimeout(() => {
-            isControllingLED = false;
-            onButton.disabled = false;
-            offButton.disabled = false;
-        }, 400);
+            $("pumpOnBtn").disabled = false;
+            $("pumpOffBtn").disabled = false;
+        }, 500);
     }
 }
 
-$("turnOnBtn").addEventListener("click", () => controlLED("ON"));
-$("turnOffBtn").addEventListener("click", () => controlLED("OFF"));
-$("refreshHistory").addEventListener("click", loadHistoryAndChart);
+$("pumpOnBtn").addEventListener("click", () => sendPump(true));
+$("pumpOffBtn").addEventListener("click", () => sendPump(false));
 
-// ========================================
-// 6. HIỂN THỊ BẢNG LỊCH SỬ & BIỂU ĐỒ
-// ========================================
+// ============================================================
+// 5. SOCKET.IO BROADCAST (NV8, NV9, NV11, NV13)
+// ============================================================
 
-function renderHistoryTable() {
-    const table = $("historyTable");
-    const rows = historyRecords.slice(0, MAX_TABLE_ROWS);
+function connectSocket() {
+    if (socket) socket.disconnect();
+    socket = io(API_BASE_URL || undefined, {
+        transports: ["websocket", "polling"],
+        withCredentials: true
+    });
 
-    if (rows.length === 0) {
-        table.innerHTML = `
-            <tr>
-                <td colspan="5" class="empty-message">
-                    Chưa có dữ liệu lịch sử
-                </td>
-            </tr>
-        `;
-        return;
-    }
+    socket.on("sensor_update", (record) => {
+        if (record.device_id !== currentDeviceId) return;
+        hideWarning();
+        renderSoil(record.soil_moisture, record.recorded_at);
+        readingsCache.unshift(record);
+        if (readingsCache.length > 60) readingsCache.length = 60;
+        renderChart();
+        renderReadingsTable();
+    });
 
-    table.innerHTML = rows.map((item) => {
-        const ledIsOn = parseLedValue(item.led);
+    socket.on("pump_update", (data) => {
+        if (data.device_id !== currentDeviceId) return;
+        if (data.status === "timeout") {
+            $("pumpMessage").textContent = `⚠️ Hết 5 giây thiết bị không phản hồi (${data.cmd_id})!`;
+        } else if (data.status === "auto") {
+            renderPumpBadge(Boolean(data.state));
+            $("pumpMessage").textContent = "🛡️ An toàn: Máy bơm tự ngắt sau 60 giây chạy liên tục.";
+        } else {
+            renderPumpBadge(Boolean(data.state));
+            $("pumpMessage").textContent = `✅ Đã xác nhận từ Arduino: Máy bơm ${data.state ? "ĐANG CHẠY" : "ĐÃ TẮT"} (${data.cmd_id}).`;
+        }
+        api(`/api/devices/${currentDeviceId}/commands`).then((r) => renderCommandsTable(r.data || [])).catch(() => {});
+    });
 
-        return `
-            <tr>
-                <td>${escapeHTML(item.id)}</td>
-                <td>${Number(item.temperature).toFixed(1)} °C</td>
-                <td>${Number(item.humidity).toFixed(1)} %</td>
-                <td class="${ledIsOn ? "led-on" : "led-off"}">
-                    ${ledIsOn ? "ON" : "OFF"}
-                </td>
-                <td>${formatDate(item.received_at)}</td>
-            </tr>
-        `;
-    }).join("");
+    socket.on("device_status", (data) => {
+        if (data.device_id !== currentDeviceId) return;
+        const isOnline = data.status === "online";
+        $("deviceStatusBadge").textContent = isOnline ? "Online" : "Offline";
+        $("deviceStatusBadge").className = `badge ${isOnline ? "online" : "offline"}`;
+    });
+
+    socket.on("sensor_warning", (data) => {
+        if (data.device_id !== currentDeviceId) return;
+        showWarning("⚠️ " + data.message);
+    });
+
+    socket.on("wifi_result", (data) => {
+        if (data.device_id !== currentDeviceId) return;
+        $("wifiMsg").textContent = data.ok
+            ? `✅ Đổi WiFi sang "${data.ssid}" thành công!`
+            : `❌ Đổi WiFi thất bại (${data.status}): ${data.error || "ESP đã quay về mạng cũ"}`;
+    });
 }
 
-function initializeChart() {
-    const ctx = $("sensorChart").getContext("2d");
+// ============================================================
+// 6. QUAN TRI VIEN: NV1 (THEM THIET BI), NV4 (DOI WIFI), NV5 (USERS)
+// ============================================================
 
-    sensorChart = new Chart(ctx, {
+$("addDeviceForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("addDeviceMsg").textContent = "";
+    try {
+        const res = await api("/api/devices", {
+            method: "POST",
+            body: JSON.stringify({
+                device_id: $("newDeviceId").value.trim(),
+                name: $("newDeviceName").value.trim()
+            })
+        });
+        $("addDeviceMsg").textContent = `✅ Đã tạo ${res.data.device_id} — Topic: ${res.topic_base}/...`;
+        $("addDeviceForm").reset();
+        await loadDevices();
+    } catch (err) {
+        $("addDeviceMsg").textContent = "❌ " + err.message;
+    }
+});
+
+$("wifiForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentDeviceId) return;
+    $("wifiMsg").textContent = "Đang gửi lệnh đổi WiFi (chờ tối đa 90 giây)...";
+    try {
+        await api(`/api/devices/${currentDeviceId}/wifi`, {
+            method: "POST",
+            body: JSON.stringify({
+                ssid: $("wifiSsid").value.trim(),
+                password: $("wifiPass").value
+            })
+        });
+        $("wifiForm").reset();
+    } catch (err) {
+        $("wifiMsg").textContent = "❌ " + err.message;
+    }
+});
+
+async function loadUsers() {
+    try {
+        const res = await api("/api/users");
+        const tbody = $("usersTable");
+        tbody.innerHTML = (res.data || []).map((u) => `
+            <tr>
+                <td>${u.id}</td>
+                <td>${escapeHtml(u.username)}</td>
+                <td>${escapeHtml(u.role)}</td>
+                <td>${u.active ? "Hoạt động" : "Đã khóa"}</td>
+                <td>
+                    ${u.id !== currentUser.id
+                        ? `<button class="btn btn-outline" onclick="toggleUser(${u.id}, ${!u.active})">${u.active ? "Khóa" : "Mở khóa"}</button>`
+                        : "-"}
+                </td>
+            </tr>
+        `).join("");
+    } catch (err) {
+        console.error(err);
+    }
+}
+
+window.toggleUser = async (id, active) => {
+    await api(`/api/users/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ active })
+    });
+    loadUsers();
+};
+
+$("addUserForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("addUserMsg").textContent = "";
+    try {
+        await api("/api/users", {
+            method: "POST",
+            body: JSON.stringify({
+                username: $("newUsername").value.trim(),
+                password: $("newPassword").value,
+                role: $("newUserRole").value
+            })
+        });
+        $("addUserMsg").textContent = "✅ Tạo tài khoản thành công!";
+        $("addUserForm").reset();
+        loadUsers();
+    } catch (err) {
+        $("addUserMsg").textContent = "❌ " + err.message;
+    }
+});
+
+// ============================================================
+// 7. BIEU DO CHART.JS & HAM HO TRO
+// ============================================================
+
+function initChart() {
+    if (soilChart) return;
+    const ctx = $("soilChart").getContext("2d");
+    soilChart = new Chart(ctx, {
         type: "line",
         data: {
             labels: [],
-            datasets: [
-                {
-                    label: "Nhiệt độ (°C)",
-                    data: [],
-                    borderColor: "#f97316",
-                    backgroundColor: "rgba(249,115,22,0.10)",
-                    borderWidth: 2,
-                    tension: 0.35,
-                    fill: true
-                },
-                {
-                    label: "Độ ẩm (%)",
-                    data: [],
-                    borderColor: "#2563eb",
-                    backgroundColor: "rgba(37,99,235,0.08)",
-                    borderWidth: 2,
-                    tension: 0.35,
-                    fill: true
-                }
-            ]
+            datasets: [{
+                label: "Độ ẩm đất (%)",
+                data: [],
+                borderColor: "#16a34a",
+                backgroundColor: "rgba(22,163,74,0.12)",
+                borderWidth: 2,
+                tension: 0.35,
+                fill: true
+            }]
         },
         options: {
             responsive: true,
             maintainAspectRatio: false,
-            interaction: {
-                intersect: false,
-                mode: "index"
-            },
-            plugins: {
-                legend: {
-                    position: "top"
-                }
-            },
-            scales: {
-                y: {
-                    beginAtZero: false
-                }
-            }
+            scales: { y: { min: 0, max: 100 } }
         }
     });
 }
 
 function renderChart() {
-    if (!sensorChart) return;
-
-    const points = historyRecords.slice(0, MAX_CHART_POINTS).reverse();
-
-    sensorChart.data.labels = points.map((item) => {
-        const date = new Date(item.received_at);
-        return date.toLocaleTimeString("vi-VN");
-    });
-
-    sensorChart.data.datasets[0].data = points.map((item) => Number(item.temperature));
-    sensorChart.data.datasets[1].data = points.map((item) => Number(item.humidity));
-
-    sensorChart.update("none");
+    if (!soilChart) return;
+    const pts = readingsCache.slice(0, 30).reverse();
+    soilChart.data.labels = pts.map((r) => new Date(r.recorded_at).toLocaleTimeString("vi-VN"));
+    soilChart.data.datasets[0].data = pts.map((r) => Number(r.soil_moisture));
+    soilChart.update("none");
 }
 
-// ========================================
-// 7. HÀM HỖ TRỢ & ĐIỀU HƯỚNG
-// ========================================
-
-function parseLedValue(value) {
-    if (typeof value === "boolean") return value;
-    if (typeof value === "number") return value === 1;
-    if (typeof value === "string") {
-        const normalized = value.trim().toLowerCase();
-        return normalized === "1" || normalized === "on" || normalized === "true";
-    }
-    return false;
+function showWarning(msg) {
+    const el = $("warningBanner");
+    el.textContent = msg;
+    el.classList.remove("hidden");
 }
 
-function formatDate(value) {
-    if (!value) return "--";
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return "--";
-    return date.toLocaleString("vi-VN");
+function hideWarning() {
+    $("warningBanner").classList.add("hidden");
 }
 
-function escapeHTML(value) {
-    return String(value ?? "").replace(/[&<>"']/g, (character) => ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#039;"
-    })[character]);
+function formatDate(v) {
+    if (!v) return "--";
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? "--" : d.toLocaleString("vi-VN");
 }
 
-function setupNavigation() {
-    const navItems = document.querySelectorAll(".nav-item");
-    navItems.forEach((item) => {
-        item.addEventListener("click", () => {
-            navItems.forEach((el) => el.classList.remove("active"));
-            item.classList.add("active");
-        });
-    });
+function escapeHtml(v) {
+    return String(v ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
+    })[c]);
 }
 
-// ========================================
-// 8. KHỞI ĐỘNG WEBSITE
-// ========================================
-
-async function initializeDashboard() {
-    setupNavigation();
-    initializeChart();
-
-    await Promise.allSettled([
-        loadLatestData(),
-        loadHistoryAndChart()
-    ]);
-
-    connectSocketIO();
-}
-
-document.addEventListener("DOMContentLoaded", initializeDashboard);
+document.addEventListener("DOMContentLoaded", checkSession);

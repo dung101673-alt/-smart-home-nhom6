@@ -1,178 +1,288 @@
 import json
 import os
+import ssl
+import threading
+import time
 import uuid
+
 import paho.mqtt.client as mqtt
 
-from database import insert_sensor_data
+from database import (
+    get_device,
+    insert_reading,
+    update_device_status,
+    update_device_pump_state,
+    update_pump_command_status,
+    update_wifi_request_status
+)
 
-
-# ==========================================
-# MQTT CONFIGURATION
-# ==========================================
-
-MQTT_BROKER = os.getenv("MQTT_BROKER", "broker.emqx.io")
+MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "false").strip().lower() == "true"
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
 
-TOPIC_TELEMETRY = os.getenv("TOPIC_TELEMETRY", "iot/nhom6-a73d9c45e1/telemetry")
-TOPIC_LED_SET = os.getenv("TOPIC_LED_SET", "iot/nhom6-a73d9c45e1/led/set")
-TOPIC_LED_STATE = os.getenv("TOPIC_LED_STATE", "iot/nhom6-a73d9c45e1/led/state")
+PUMP_TIMEOUT_SEC = 5.0
+WIFI_TIMEOUT_SEC = 90.0
+STALE_SENSOR_SEC = 30.0
 
-_telemetry_callback = None
-_led_state_callback = None
-_mqtt_started = False
-
-
-def set_telemetry_callback(callback):
-    global _telemetry_callback
-    _telemetry_callback = callback
-
-
-def set_led_state_callback(callback):
-    global _led_state_callback
-    _led_state_callback = callback
+_emit_fn = None
+_started = False
+_lock = threading.Lock()
+_pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
+_pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
+_last_sensor_ts = {}        # device_id -> monotonic timestamp
+_stale_warned = set()       # device_ids currently warned
 
 
-def _parse_led_value(led_value):
-    if isinstance(led_value, str):
-        return led_value.strip().lower() in ("1", "on", "true")
-    return bool(led_value)
+def set_socket_emitter(fn):
+    global _emit_fn
+    _emit_fn = fn
 
 
-# ==========================================
-# MQTT CALLBACKS
-# ==========================================
+def _emit(event_name, payload):
+    if _emit_fn:
+        try:
+            _emit_fn(event_name, payload)
+        except Exception as err:
+            print(f"[SOCKET EMIT ERROR] {event_name}: {err}")
+
+
+# ============================================================
+# MQTT CALLBACKS (SUBSCRIBE WILDCARD btl/+/...)
+# ============================================================
 
 def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code == 0:
-        print("MQTT CONNECTED!")
-        client.subscribe(TOPIC_TELEMETRY)
-        client.subscribe(TOPIC_LED_STATE)
-        print("Subscribed:", TOPIC_TELEMETRY, "and", TOPIC_LED_STATE)
+        print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
+        client.subscribe("btl/+/sensor")
+        client.subscribe("btl/+/pump/state")
+        client.subscribe("btl/+/wifi/result")
+        client.subscribe("btl/+/status")
     else:
-        print("MQTT connection failed:", reason_code)
+        print("[MQTT] Connection failed:", reason_code)
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
-    print("MQTT DISCONNECTED:", reason_code)
+    print("[MQTT] Disconnected:", reason_code)
 
 
 def on_message(client, userdata, msg):
     try:
-        payload = msg.payload.decode("utf-8").strip()
-
-        if msg.topic == TOPIC_LED_STATE:
-            led = _parse_led_value(payload)
-            print(f"[MQTT] LED STATE: {'ON' if led else 'OFF'}")
-            if _led_state_callback:
-                _led_state_callback(led)
+        parts = msg.topic.split("/")
+        if len(parts) < 3 or parts[0] != "btl":
             return
 
-        if msg.topic != TOPIC_TELEMETRY:
+        device_id = parts[1]
+        subtopic = "/".join(parts[2:])
+        payload_text = msg.payload.decode("utf-8").strip()
+
+        # Chi xu ly thiet bi da khai bao trong DB (NV1)
+        if not get_device(device_id):
             return
 
-        print("\n========== MQTT DATA ==========")
-        print("Topic:", msg.topic)
-        print("Payload:", payload)
-
-        data = json.loads(payload)
-
-        # Chi chap nhan du lieu tu UART
-        if data.get("uart") is not True:
-            print("Invalid UART data!")
+        # 1. NV11: Trang thai online/offline (LWT retained)
+        if subtopic == "status":
+            status = "online" if payload_text == "online" else "offline"
+            updated = update_device_status(device_id, status)
+            if status == "online":
+                _last_sensor_ts[device_id] = time.monotonic()
+                _stale_warned.discard(device_id)
+            else:
+                _last_sensor_ts.pop(device_id, None)
+                _stale_warned.discard(device_id)
+            if updated:
+                _emit("device_status", updated)
             return
 
-        temperature = float(data["temperature"])
-        humidity = float(data["humidity"])
+        data = json.loads(payload_text)
 
-        if not -40 <= temperature <= 125:
-            print("Invalid temperature!")
+        # 2. NV7 & NV13: Du lieu cam bien do am dat
+        if subtopic == "sensor":
+            _last_sensor_ts[device_id] = time.monotonic()
+            _stale_warned.discard(device_id)
+
+            if data.get("error") is True or data.get("soil") is None:
+                _emit("sensor_warning", {
+                    "device_id": device_id,
+                    "type": "sensor_error",
+                    "message": "Cam bien do am dat bi loi hoac dut day!"
+                })
+                return
+
+            soil = float(data["soil"])
+            if not 0.0 <= soil <= 100.0:
+                return
+
+            record = insert_reading(device_id, soil)
+            _emit("sensor_update", record)
             return
 
-        if not 0 <= humidity <= 100:
-            print("Invalid humidity!")
+        # 3. NV9 & NV12: Phan hoi trang thai thuc cua may bom
+        if subtopic == "pump/state":
+            cmd_id = str(data.get("cmdId", "sync"))
+            state = bool(int(data.get("state", 0)))
+            update_device_pump_state(device_id, state)
+
+            with _lock:
+                timer_entry = _pending_pump_timers.pop(cmd_id, None)
+            if timer_entry:
+                timer_entry[0].cancel()
+                update_pump_command_status(cmd_id, "ack")
+
+            _emit("pump_update", {
+                "device_id": device_id,
+                "cmd_id": cmd_id,
+                "state": state,
+                "status": "ack" if cmd_id not in ("sync", "auto") else cmd_id
+            })
             return
 
-        led = _parse_led_value(data["led"])
+        # 4. NV4: Ket qua doi WiFi tu xa
+        if subtopic == "wifi/result":
+            cmd_id = str(data.get("cmdId", ""))
+            ok = bool(data.get("ok", False))
+            err_msg = data.get("error", "")
 
-        # Luu du lieu vao Neon PostgreSQL va lay ban ghi vua luu
-        record = insert_sensor_data(temperature, humidity, led)
+            with _lock:
+                timer_entry = _pending_wifi_timers.pop(cmd_id, None)
+            ssid = None
+            if timer_entry:
+                timer_entry[0].cancel()
+                ssid = timer_entry[2]
 
-        print("Temperature:", temperature, "C")
-        print("Humidity:", humidity, "%")
-        print("LED:", "ON" if led else "OFF")
-        print("DATABASE INSERT: SUCCESS")
-        print("===============================\n")
-
-        # Broadcast real-time xuong tat ca Client qua Socket.IO
-        if _telemetry_callback:
-            _telemetry_callback(record)
+            status = "ok" if ok else "failed"
+            update_wifi_request_status(cmd_id, status, device_id=device_id, ssid=ssid)
+            _emit("wifi_result", {
+                "device_id": device_id,
+                "cmd_id": cmd_id,
+                "ok": ok,
+                "status": status,
+                "ssid": ssid,
+                "error": err_msg
+            })
 
     except Exception as error:
-        print("MQTT DATA ERROR:", error)
+        print("[MQTT MESSAGE ERROR]", error)
 
 
-# ==========================================
-# MQTT CLIENT (UNIQUE CLIENT ID)
-# ==========================================
+# ============================================================
+# MQTT CLIENT & BACKGROUND STALE MONITOR
+# ============================================================
 
 client = mqtt.Client(
     callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-    client_id=f"smart-home-nhom6-backend-{uuid.uuid4().hex[:8]}"
+    client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}"
 )
-
 client.on_connect = on_connect
 client.on_disconnect = on_disconnect
 client.on_message = on_message
 client.reconnect_delay_set(min_delay=1, max_delay=30)
 
+if MQTT_USERNAME:
+    client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+
+if MQTT_USE_TLS:
+    client.tls_set(cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _stale_sensor_loop():
+    while True:
+        time.sleep(5)
+        now = time.monotonic()
+        for dev_id, last_ts in list(_last_sensor_ts.items()):
+            if now - last_ts >= STALE_SENSOR_SEC and dev_id not in _stale_warned:
+                _stale_warned.add(dev_id)
+                _emit("sensor_warning", {
+                    "device_id": dev_id,
+                    "type": "stale",
+                    "message": "Thiet bi online nhung qua 30 giay khong co du lieu do (kiem tra UART/Arduino)."
+                })
+
 
 def start_mqtt():
-    global _mqtt_started
-    if _mqtt_started:
+    global _started
+    if _started:
         return
-
     try:
-        print("Connecting MQTT Broker asynchronously...")
-        client.connect_async(
-            MQTT_BROKER,
-            MQTT_PORT,
-            keepalive=60
-        )
+        client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
         client.loop_start()
-        _mqtt_started = True
-        print("MQTT Handler started!")
-    except Exception as error:
-        print("MQTT START ERROR:", error)
+        t = threading.Thread(target=_stale_sensor_loop, daemon=True)
+        t.start()
+        _started = True
+        print("[MQTT] Async handler & stale-sensor monitor started.")
+    except Exception as err:
+        print("[MQTT START ERROR]", err)
 
 
 def is_mqtt_connected():
     return client.is_connected()
 
 
-# ==========================================
-# SEND LED COMMAND
-# ==========================================
+# ============================================================
+# GUI LENH BOM (CO TIMEOUT 5S - NV9) & DOI WIFI (TIMEOUT 90S - NV4)
+# ============================================================
 
-def control_led(state):
-    try:
-        if not client.is_connected():
-            print("LED COMMAND FAILED: MQTT not connected")
-            return False
+def _on_pump_timeout(cmd_id, device_id, state):
+    with _lock:
+        entry = _pending_pump_timers.pop(cmd_id, None)
+    if not entry:
+        return
+    update_pump_command_status(cmd_id, "timeout")
+    _emit("pump_update", {
+        "device_id": device_id,
+        "cmd_id": cmd_id,
+        "state": state,
+        "status": "timeout",
+        "error": "Qua 5 giay khong nhan duoc phan hoi tu thiet bi!"
+    })
 
-        payload = "1" if state else "0"
-        result = client.publish(
-            TOPIC_LED_SET,
-            payload,
-            qos=0
-        )
 
-        if result.rc == mqtt.MQTT_ERR_SUCCESS:
-            print("LED COMMAND SENT:", payload)
-            return True
-
-        print("LED COMMAND FAILED:", result.rc)
+def send_pump_command(device_id, cmd_id, state):
+    if not client.is_connected():
         return False
 
-    except Exception as error:
-        print("LED CONTROL ERROR:", error)
+    payload = json.dumps({"cmdId": cmd_id, "state": 1 if state else 0})
+    result = client.publish(f"btl/{device_id}/pump/set", payload, qos=1)
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
         return False
+
+    timer = threading.Timer(PUMP_TIMEOUT_SEC, _on_pump_timeout, args=(cmd_id, device_id, bool(state)))
+    timer.daemon = True
+    with _lock:
+        _pending_pump_timers[cmd_id] = (timer, device_id, bool(state))
+    timer.start()
+    return True
+
+
+def _on_wifi_timeout(cmd_id, device_id, ssid):
+    with _lock:
+        entry = _pending_wifi_timers.pop(cmd_id, None)
+    if not entry:
+        return
+    update_wifi_request_status(cmd_id, "timeout")
+    _emit("wifi_result", {
+        "device_id": device_id,
+        "cmd_id": cmd_id,
+        "ok": False,
+        "status": "timeout",
+        "ssid": ssid,
+        "error": "Qua 90 giay khong nhan duoc ket qua doi WiFi!"
+    })
+
+
+def send_wifi_change_command(device_id, cmd_id, ssid, password):
+    if not client.is_connected():
+        return False
+
+    payload = json.dumps({"cmdId": cmd_id, "ssid": ssid, "pass": password})
+    result = client.publish(f"btl/{device_id}/wifi/set", payload, qos=1, retain=False)
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        return False
+
+    timer = threading.Timer(WIFI_TIMEOUT_SEC, _on_wifi_timeout, args=(cmd_id, device_id, ssid))
+    timer.daemon = True
+    with _lock:
+        _pending_wifi_timers[cmd_id] = (timer, device_id, ssid)
+    timer.start()
+    return True

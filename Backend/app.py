@@ -1,33 +1,65 @@
 import encodings.idna  # noqa: F401 - preload idna codec for werkzeug/gunicorn
 import os
+import re
+import uuid
+from functools import wraps
 from pathlib import Path
-from flask import Flask, jsonify, request, send_from_directory
+
+from flask import Flask, jsonify, request, session, send_from_directory
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
 from database import (
     init_database,
-    get_latest_data,
-    get_history_data
+    authenticate_user,
+    get_user_by_id,
+    list_users,
+    create_user,
+    set_user_active,
+    list_devices,
+    get_device,
+    create_device,
+    get_latest_reading,
+    get_readings_and_stats,
+    create_pump_command,
+    update_pump_command_status,
+    list_pump_commands,
+    create_wifi_request,
+    update_wifi_request_status
 )
 
 from mqtt_handler import (
     start_mqtt,
-    control_led,
     is_mqtt_connected,
-    set_telemetry_callback,
-    set_led_state_callback
+    set_socket_emitter,
+    send_pump_command,
+    send_wifi_change_command
 )
 
-
-# ==========================================
+# ============================================================
 # FLASK & SOCKET.IO CONFIGURATION
-# ==========================================
+# ============================================================
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "Frontend"
+DEVICE_ID_REGEX = re.compile(r"^[a-z0-9_-]{3,32}$")
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "*"}})
+app.secret_key = os.getenv("SECRET_KEY", "smart-garden-dev-secret-change-me")
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+if os.getenv("RENDER") or os.getenv("COOKIE_SAMESITE_NONE", "").lower() == "true":
+    app.config["SESSION_COOKIE_SAMESITE"] = "None"
+    app.config["SESSION_COOKIE_SECURE"] = True
+else:
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+ALLOWED_ORIGINS = [
+    "https://dung101673-alt.github.io",
+    "https://nguyenhoangan28.github.io",
+    "https://smart-home-nhom6-djkq.onrender.com",
+    "http://127.0.0.1:5000",
+    "http://localhost:5000"
+]
+CORS(app, supports_credentials=True, origins=ALLOWED_ORIGINS)
 
 socketio = SocketIO(
     app,
@@ -35,36 +67,45 @@ socketio = SocketIO(
     async_mode="threading"
 )
 
-
-# ==========================================
-# SOCKET BROADCAST CALLBACKS (MQTT -> CLIENTS)
-# ==========================================
-
-def broadcast_sensor_update(record):
-    socketio.emit("sensor_update", record)
+set_socket_emitter(lambda event, data: socketio.emit(event, data))
 
 
-def broadcast_led_state(led_state):
-    socketio.emit("led_state_update", {"led": bool(led_state)})
+# ============================================================
+# AUTH & ROLE DECORATORS (NV5, NV6)
+# ============================================================
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        user_id = session.get("user_id")
+        if not user_id:
+            return jsonify({"success": False, "error": "Chua dang nhap"}), 401
+        user = get_user_by_id(user_id)
+        if not user or not user["active"]:
+            session.clear()
+            return jsonify({"success": False, "error": "Tai khoan da bi khoa"}), 403
+        request.current_user = user
+        return fn(*args, **kwargs)
+    return wrapper
 
 
-set_telemetry_callback(broadcast_sensor_update)
-set_led_state_callback(broadcast_led_state)
+def admin_required(fn):
+    @wraps(fn)
+    @login_required
+    def wrapper(*args, **kwargs):
+        if request.current_user["role"] != "admin":
+            return jsonify({"success": False, "error": "Chi Quan tri vien moi co quyen nay"}), 403
+        return fn(*args, **kwargs)
+    return wrapper
 
 
-# ==========================================
-# PHUC VU FRONTEND (HTTP GET -> index.html)
-# ==========================================
+# ============================================================
+# PHUC VU GIAO DIEN WEB (HTTP GET -> index.html)
+# ============================================================
 
 @app.route("/", methods=["GET"])
 def serve_index():
-    if (FRONTEND_DIR / "index.html").exists():
-        return send_from_directory(FRONTEND_DIR, "index.html")
-    return jsonify({
-        "system": "SMART HOME NHOM 6",
-        "status": "running",
-        "message": "Flask Backend + Socket.IO is working"
-    })
+    return send_from_directory(FRONTEND_DIR, "index.html")
 
 
 @app.route("/style.css", methods=["GET"])
@@ -77,217 +118,285 @@ def serve_js():
     return send_from_directory(FRONTEND_DIR, "script.js")
 
 
-# ==========================================
-# API 1: KIEM TRA TRANG THAI BACKEND
-# ==========================================
-
 @app.route("/api/health", methods=["GET"])
-def health_check():
+def health():
     return jsonify({
         "success": True,
-        "system": "SMART HOME NHOM 6",
-        "status": "running",
+        "system": "SMART GARDEN IOT",
         "mqtt_connected": is_mqtt_connected()
     }), 200
 
 
-# ==========================================
-# API 2: LAY DU LIEU MOI NHAT
-# ==========================================
+# ============================================================
+# AUTH API (NV6)
+# ============================================================
 
-@app.route("/api/latest", methods=["GET"])
-def latest_data():
-    try:
-        data = get_latest_data()
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
 
-        if data is None:
-            return jsonify({
-                "success": True,
-                "message": "Chua co du lieu cam bien",
-                "data": None
-            }), 200
+    if not username or not password:
+        return jsonify({"success": False, "error": "Vui long nhap ten dang nhap va mat khau"}), 400
 
-        return jsonify({
-            "success": True,
-            "data": data
-        }), 200
+    user = authenticate_user(username, password)
+    if not user:
+        return jsonify({"success": False, "error": "Sai tai khoan, mat khau hoac tai khoan bi khoa"}), 401
 
-    except Exception as error:
-        print("API /api/latest ERROR:", error)
-        return jsonify({
-            "success": False,
-            "error": "Khong the doc du lieu moi nhat tu Database"
-        }), 500
+    session["user_id"] = user["id"]
+    return jsonify({"success": True, "user": user}), 200
 
 
-# ==========================================
-# API 3: LAY LICH SU CAM BIEN
-# ==========================================
-
-@app.route("/api/history", methods=["GET"])
-def history_data():
-    try:
-        limit = request.args.get("limit", default=50, type=int)
-
-        if limit is None or limit < 1 or limit > 1000:
-            return jsonify({
-                "success": False,
-                "error": "Limit phai tu 1 den 1000"
-            }), 400
-
-        records = get_history_data(limit=limit)
-
-        return jsonify({
-            "success": True,
-            "count": len(records),
-            "data": records
-        }), 200
-
-    except Exception as error:
-        print("API /api/history ERROR:", error)
-        return jsonify({
-            "success": False,
-            "error": "Khong the doc lich su tu Database"
-        }), 500
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    session.clear()
+    return jsonify({"success": True}), 200
 
 
-# ==========================================
-# API 4: DIEU KHIEN LED
-# ==========================================
-
-def _parse_led_request_state(state):
-    if isinstance(state, bool):
-        return state
-    if isinstance(state, int) and state in (0, 1):
-        return bool(state)
-    if isinstance(state, str):
-        value = state.strip().lower()
-        if value in ("on", "1", "true"):
-            return True
-        if value in ("off", "0", "false"):
-            return False
-    return None
+@app.route("/api/me", methods=["GET"])
+def api_me():
+    user_id = session.get("user_id")
+    if not user_id:
+        return jsonify({"success": False, "user": None}), 200
+    user = get_user_by_id(user_id)
+    if not user or not user["active"]:
+        session.clear()
+        return jsonify({"success": False, "user": None}), 200
+    return jsonify({"success": True, "user": user}), 200
 
 
-@app.route("/api/led", methods=["POST"])
-def led_control():
-    try:
-        data = request.get_json(silent=True)
+# ============================================================
+# USER MANAGEMENT API (NV5 - ADMIN ONLY)
+# ============================================================
 
-        if not isinstance(data, dict) or "state" not in data:
-            return jsonify({
-                "success": False,
-                "error": "Thieu truong state"
-            }), 400
+@app.route("/api/users", methods=["GET"])
+@admin_required
+def api_list_users():
+    return jsonify({"success": True, "data": list_users()}), 200
 
-        led_state = _parse_led_request_state(data["state"])
-        if led_state is None:
-            return jsonify({
-                "success": False,
-                "error": "State chi nhan ON/OFF hoac 1/0"
-            }), 400
 
-        result = control_led(led_state)
+@app.route("/api/users", methods=["POST"])
+@admin_required
+def api_create_user():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    role = str(data.get("role", "user")).strip().lower()
 
-        if not result:
-            return jsonify({
-                "success": False,
-                "error": "Khong gui duoc lenh MQTT (Broker chua ket noi)"
-            }), 503
+    if not re.match(r"^[a-zA-Z0-9_.-]{3,32}$", username):
+        return jsonify({"success": False, "error": "Username phai tu 3-32 ky tu (chu, so, _, ., -)"}), 400
+    if len(password) < 6:
+        return jsonify({"success": False, "error": "Mat khau phai tu 6 ky tu tro len"}), 400
+    if role not in ("admin", "user"):
+        return jsonify({"success": False, "error": "Role chi nhan admin hoac user"}), 400
 
-        return jsonify({
-            "success": True,
-            "message": "Da gui lenh dieu khien LED",
-            "requested_state": "ON" if led_state else "OFF"
-        }), 200
+    created = create_user(username, password, role)
+    if not created:
+        return jsonify({"success": False, "error": "Username da ton tai"}), 409
 
-    except Exception as error:
-        print("API /api/led ERROR:", error)
+    return jsonify({"success": True, "data": created}), 201
+
+
+@app.route("/api/users/<int:target_id>", methods=["PATCH"])
+@admin_required
+def api_toggle_user(target_id):
+    if target_id == request.current_user["id"]:
+        return jsonify({"success": False, "error": "Khong the tu khoa tai khoan cua chinh minh"}), 400
+
+    data = request.get_json(silent=True) or {}
+    if "active" not in data:
+        return jsonify({"success": False, "error": "Thieu truong active"}), 400
+
+    updated = set_user_active(target_id, bool(data["active"]))
+    if not updated:
+        return jsonify({"success": False, "error": "Khong tim thay tai khoan"}), 404
+
+    return jsonify({"success": True, "data": updated}), 200
+
+
+# ============================================================
+# DEVICE API (NV1, NV7, NV8, NV10)
+# ============================================================
+
+@app.route("/api/devices", methods=["GET"])
+@login_required
+def api_list_devices():
+    return jsonify({"success": True, "data": list_devices()}), 200
+
+
+@app.route("/api/devices", methods=["POST"])
+@admin_required
+def api_create_device():
+    data = request.get_json(silent=True) or {}
+    device_id = str(data.get("device_id", "")).strip()
+    name = str(data.get("name", "")).strip()
+
+    if not DEVICE_ID_REGEX.match(device_id):
         return jsonify({
             "success": False,
-            "error": "Loi he thong khi dieu khien LED"
-        }), 500
+            "error": "Ma thiet bi khong hop le (chi dung chu thuong, so, -, _; khong dung /, +, #)"
+        }), 400
+    if not name:
+        return jsonify({"success": False, "error": "Thieu ten thiet bi"}), 400
+
+    created = create_device(device_id, name)
+    if not created:
+        return jsonify({"success": False, "error": "Ma thiet bi da ton tai"}), 409
+
+    return jsonify({
+        "success": True,
+        "data": created,
+        "topic_base": f"btl/{device_id}"
+    }), 201
 
 
-# ==========================================
-# SOCKET.IO EVENTS (CLIENT <-> SERVER)
-# ==========================================
+@app.route("/api/devices/<device_id>/latest", methods=["GET"])
+@login_required
+def api_device_latest(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    reading = get_latest_reading(device_id)
+    return jsonify({"success": True, "device": device, "reading": reading}), 200
+
+
+@app.route("/api/devices/<device_id>/readings", methods=["GET"])
+@login_required
+def api_device_readings(device_id):
+    if not get_device(device_id):
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    range_key = request.args.get("range", "24h")
+    limit = request.args.get("limit", default=60, type=int)
+    limit = max(1, min(limit or 60, 500))
+
+    records, stats = get_readings_and_stats(device_id, range_key=range_key, limit=limit)
+    return jsonify({
+        "success": True,
+        "range": range_key,
+        "stats": stats,
+        "data": records
+    }), 200
+
+
+@app.route("/api/devices/<device_id>/commands", methods=["GET"])
+@login_required
+def api_device_commands(device_id):
+    if not get_device(device_id):
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+    return jsonify({"success": True, "data": list_pump_commands(device_id)}), 200
+
+
+# ============================================================
+# PUMP CONTROL (NV9 - CO cmdId VA TIMEOUT 5 GIAY)
+# ============================================================
+
+@app.route("/api/devices/<device_id>/pump", methods=["POST"])
+@login_required
+def api_control_pump(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "state" not in data:
+        return jsonify({"success": False, "error": "Thieu truong state (0 hoac 1)"}), 400
+
+    raw_state = data["state"]
+    if isinstance(raw_state, bool):
+        state = raw_state
+    elif isinstance(raw_state, int) and raw_state in (0, 1):
+        state = bool(raw_state)
+    elif isinstance(raw_state, str) and raw_state.strip().lower() in ("1", "on", "true", "0", "off", "false"):
+        state = raw_state.strip().lower() in ("1", "on", "true")
+    else:
+        return jsonify({"success": False, "error": "State khong hop le"}), 400
+
+    cmd_id = "p_" + uuid.uuid4().hex[:8]
+    create_pump_command(cmd_id, device_id, request.current_user["id"], state)
+
+    if not send_pump_command(device_id, cmd_id, state):
+        update_pump_command_status(cmd_id, "failed")
+        return jsonify({"success": False, "error": "Broker MQTT chua ket noi"}), 503
+
+    return jsonify({
+        "success": True,
+        "cmd_id": cmd_id,
+        "state": state,
+        "status": "pending"
+    }), 202
+
+
+# ============================================================
+# REMOTE WIFI CHANGE (NV4 - ADMIN ONLY, TIMEOUT 90S)
+# ============================================================
+
+@app.route("/api/devices/<device_id>/wifi", methods=["POST"])
+@admin_required
+def api_change_wifi(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    data = request.get_json(silent=True) or {}
+    ssid = str(data.get("ssid", "")).strip()
+    password = str(data.get("password", ""))
+
+    if not ssid:
+        return jsonify({"success": False, "error": "Vui long nhap ten WiFi moi (SSID)"}), 400
+
+    cmd_id = "w_" + uuid.uuid4().hex[:8]
+    create_wifi_request(cmd_id, device_id, ssid)
+
+    if not send_wifi_change_command(device_id, cmd_id, ssid, password):
+        update_wifi_request_status(cmd_id, "failed")
+        return jsonify({"success": False, "error": "Broker MQTT chua ket noi"}), 503
+
+    return jsonify({
+        "success": True,
+        "cmd_id": cmd_id,
+        "ssid": ssid,
+        "status": "pending"
+    }), 202
+
+
+# ============================================================
+# SOCKET.IO EVENTS
+# ============================================================
 
 @socketio.on("connect")
-def handle_socket_connect():
-    print("Socket.IO client connected:", request.sid)
-    try:
-        latest = get_latest_data()
-        if latest is not None:
-            socketio.emit("sensor_update", latest, to=request.sid)
-    except Exception as error:
-        print("Socket connect initial fetch error:", error)
+def on_socket_connect():
+    print("[SOCKET] Client connected:", request.sid)
 
 
 @socketio.on("disconnect")
-def handle_socket_disconnect():
-    print("Socket.IO client disconnected:", request.sid)
+def on_socket_disconnect():
+    print("[SOCKET] Client disconnected:", request.sid)
 
 
-@socketio.on("control_led")
-def handle_socket_control_led(data):
-    if not isinstance(data, dict) or "state" not in data:
-        return {"success": False, "error": "Thieu truong state"}
+# ============================================================
+# INITIALIZE SERVICES
+# ============================================================
 
-    led_state = _parse_led_request_state(data["state"])
-    if led_state is None:
-        return {"success": False, "error": "State khong hop le"}
-
-    ok = control_led(led_state)
-    return {
-        "success": ok,
-        "requested_state": "ON" if led_state else "OFF"
-    }
-
-
-# ==========================================
-# KHOI DONG DATABASE VA MQTT
-# ==========================================
-
-_services_initialized = False
+_initialized = False
 
 
 def initialize_services():
-    global _services_initialized
-    if _services_initialized:
+    global _initialized
+    if _initialized:
         return
-
-    print("===================================")
-    print("       SMART HOME NHOM 6")
-    print("===================================")
-
     try:
-        print("Initializing Database...")
         init_database()
-    except Exception as error:
-        print("DATABASE INIT WARNING:", error)
-
-    print("Starting MQTT...")
+    except Exception as err:
+        print("[DB INIT WARNING]", err)
     start_mqtt()
-
-    _services_initialized = True
-    print("Backend services initialized!")
+    _initialized = True
 
 
 initialize_services()
 
-
-# ==========================================
-# MAIN - CHAY LOCAL
-# ==========================================
-
 if __name__ == "__main__":
-    print("Starting Flask + Socket.IO Backend...")
     port = int(os.environ.get("PORT", 5000))
-    socketio.run(
-        app,
-        host="0.0.0.0",
-        port=port,
-        debug=False,
-        allow_unsafe_werkzeug=True
-    )
+    socketio.run(app, host="0.0.0.0", port=port, debug=False, allow_unsafe_werkzeug=True)

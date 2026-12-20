@@ -1,214 +1,182 @@
-
 <!DOCTYPE html>
 <html lang="vi">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>IOT SMART HOME - NHÓM 6</title>
+    <title>Vườn Cây Thông Minh - IoT Dashboard</title>
     <link rel="stylesheet" href="style.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/socket.io-client@4/dist/socket.io.min.js"></script>
 </head>
 <body>
 
-<div class="app-container">
+<!-- MAN HINH DANG NHAP (NV6) -->
+<div id="loginView" class="login-screen">
+    <div class="login-card">
+        <div class="brand-badge">🌱 SMART GARDEN IOT</div>
+        <h1>Đăng nhập hệ thống</h1>
+        <p class="muted">Giám sát độ ẩm đất & điều khiển máy bơm từ xa</p>
 
-    <aside class="sidebar">
-        <div class="logo">
-            <div class="logo-icon">⌂</div>
-            <div>
-                <h2>IOT SMART HOME</h2>
-                <span>NHÓM 6</span>
-            </div>
+        <form id="loginForm">
+            <label>Tên đăng nhập</label>
+            <input type="text" id="loginUsername" placeholder="admin" required autocomplete="username">
+
+            <label>Mật khẩu</label>
+            <input type="password" id="loginPassword" placeholder="••••••" required autocomplete="current-password">
+
+            <button type="submit" class="btn btn-primary full">Đăng nhập</button>
+            <p id="loginError" class="error-text"></p>
+        </form>
+        <p class="hint">Mặc định lần đầu: <code>admin</code> / <code>admin123</code></p>
+    </div>
+</div>
+
+<!-- GIAO DIEN CHINH SAU KHI DANG NHAP -->
+<div id="appView" class="app hidden">
+    <header class="topbar">
+        <div class="topbar-left">
+            <span class="logo">🌱 Vườn Cây Thông Minh</span>
+            <select id="deviceSelect" class="device-select"></select>
+            <span id="deviceStatusBadge" class="badge offline">Offline</span>
         </div>
-
-        <nav>
-            <a href="#dashboard" class="nav-item active"><span class="nav-icon">▦</span><span class="nav-text">Dashboard</span></a>
-            <a href="#devices" class="nav-item"><span class="nav-icon">▣</span><span class="nav-text">Thiết bị</span></a>
-            <a href="#history" class="nav-item"><span class="nav-icon">◷</span><span class="nav-text">Lịch sử</span></a>
-        </nav>
-
-        <div class="sidebar-bottom">
-            <div class="connection-card">
-                <span class="status-dot" id="sidebarDot"></span>
-                <div>
-                    <strong id="sidebarStatus">Đang kết nối...</strong>
-                    <small>Backend + Socket.IO</small>
-                </div>
-            </div>
-            <p>IOT SMART HOME SYSTEM v2.0</p>
+        <div class="topbar-right">
+            <span id="userBadge" class="user-pill"></span>
+            <button id="logoutBtn" class="btn btn-outline">Đăng xuất</button>
         </div>
-    </aside>
+    </header>
 
-    <main class="main-content">
+    <main class="container">
+        <!-- CANH BAO CAM BIEN / MAT DU LIEU (NV13) -->
+        <div id="warningBanner" class="warning-banner hidden"></div>
 
-        <header class="topbar">
-            <div>
-                <h1>Dashboard</h1>
-                <p>Hệ thống giám sát và điều khiển nhà thông minh</p>
+        <!-- THE CAM BIEN & DIEU KHIEN BOM (NV8, NV9) -->
+        <section class="grid-2">
+            <div class="card">
+                <div class="card-head">
+                    <h3>💧 Độ ẩm đất</h3>
+                    <span id="lastUpdate" class="muted small">Chưa có dữ liệu</span>
+                </div>
+                <div class="big-metric">
+                    <span id="soilValue">--</span><span class="unit">%</span>
+                </div>
+                <div class="progress-bar">
+                    <div id="soilBar" class="progress-fill" style="width:0%"></div>
+                </div>
+                <p id="soilStatusText" class="muted small">Đang chờ tín hiệu từ Arduino...</p>
             </div>
 
-            <div class="topbar-right">
-                <span class="status-badge" id="connectionBadge">
-                    <span class="status-dot"></span>
-                    Đang kiểm tra
-                </span>
-                <div class="avatar">N6</div>
-            </div>
-        </header>
-
-        <section id="dashboard">
-
-            <div class="welcome-card">
-                <div>
-                    <span class="welcome-label">IOT MONITORING SYSTEM</span>
-                    <h2>SMART HOME - NHÓM 6</h2>
-                    <p>Giám sát môi trường và điều khiển thiết bị từ xa.</p>
+            <div class="card">
+                <div class="card-head">
+                    <h3>🚰 Máy bơm nước (Relay Kênh 1)</h3>
+                    <span id="pumpBadge" class="badge off">ĐANG TẮT</span>
                 </div>
-                <div class="welcome-icon">⌂</div>
-            </div>
-
-            <div class="section-heading">
-                <div>
-                    <h2>Tổng quan cảm biến</h2>
-                    <p>Dữ liệu thu thập từ cảm biến DHT11</p>
+                <p class="muted small">Lệnh điều khiển có mã <code>cmdId</code> và xác nhận thực trong 5 giây (NV9).</p>
+                <div class="btn-row">
+                    <button id="pumpOnBtn" class="btn btn-success">BẬT BƠM</button>
+                    <button id="pumpOffBtn" class="btn btn-danger">TẮT BƠM</button>
                 </div>
-                <span class="update-time" id="lastUpdate">Chưa có dữ liệu</span>
-            </div>
-
-            <div class="sensor-grid">
-
-                <div class="sensor-card">
-                    <div class="sensor-top">
-                        <div class="sensor-icon temperature-icon">♨</div>
-                        <span class="sensor-tag">NHIỆT ĐỘ</span>
-                    </div>
-                    <div class="sensor-value">
-                        <span id="temperature">--</span>
-                        <span class="unit">°C</span>
-                    </div>
-                    <p>Nhiệt độ môi trường</p>
-                </div>
-
-                <div class="sensor-card">
-                    <div class="sensor-top">
-                        <div class="sensor-icon humidity-icon">💧</div>
-                        <span class="sensor-tag">ĐỘ ẨM</span>
-                    </div>
-                    <div class="sensor-value">
-                        <span id="humidity">--</span>
-                        <span class="unit">%</span>
-                    </div>
-                    <p>Độ ẩm không khí</p>
-                </div>
-
-                <div class="sensor-card">
-                    <div class="sensor-top">
-                        <div class="sensor-icon device-icon">💡</div>
-                        <span class="sensor-tag">TRẠNG THÁI LED</span>
-                    </div>
-                    <div class="sensor-value device-value" id="ledStatus">OFF</div>
-                    <p>Trạng thái LED</p>
-                </div>
-
+                <p id="pumpMessage" class="status-note">Chọn nút để điều khiển máy bơm.</p>
             </div>
         </section>
 
-        <section id="devices">
-
-            <div class="section-heading">
+        <!-- THONG KE & BIEU DO (NV10) -->
+        <section class="card">
+            <div class="card-head wrap">
                 <div>
-                    <h2>Điều khiển thiết bị</h2>
-                    <p>Điều khiển LED thông qua ESP8266</p>
+                    <h3>📊 Thống kê & Biểu đồ độ ẩm đất</h3>
+                    <p class="muted small">Đọc từ PostgreSQL — xem được ngay cả khi thiết bị offline</p>
+                </div>
+                <div class="btn-row">
+                    <select id="rangeSelect" class="device-select">
+                        <option value="1h">1 giờ qua</option>
+                        <option value="24h" selected>24 giờ qua</option>
+                        <option value="7d">7 ngày qua</option>
+                        <option value="30d">30 ngày qua</option>
+                    </select>
+                    <button id="refreshStatsBtn" class="btn btn-outline">↻ Làm mới</button>
                 </div>
             </div>
 
-            <div class="device-card">
-                <div class="device-info">
-                    <div class="device-icon-large">💡</div>
-                    <div>
-                        <h3>Đèn LED</h3>
-                        <p>Arduino UNO + ESP8266</p>
-                        <span class="device-state" id="ledDescription">
-                            Đang chờ dữ liệu...
-                        </span>
-                    </div>
-                </div>
+            <div class="stats-grid">
+                <div class="stat-box"><span>Thấp nhất (Min)</span><strong id="statMin">--</strong></div>
+                <div class="stat-box"><span>Trung bình (Avg)</span><strong id="statAvg">--</strong></div>
+                <div class="stat-box"><span>Cao nhất (Max)</span><strong id="statMax">--</strong></div>
+                <div class="stat-box"><span>Số mẫu đo</span><strong id="statCount">0</strong></div>
+            </div>
 
-                <div class="led-controls">
-                    <button class="led-button on-button" id="turnOnBtn">
-                        BẬT ĐÈN
-                    </button>
-                    <button class="led-button off-button" id="turnOffBtn">
-                        TẮT ĐÈN
-                    </button>
-                </div>
-
-                <p class="control-message" id="controlMessage">
-                    Chọn nút để điều khiển LED.
-                </p>
+            <div class="chart-box">
+                <canvas id="soilChart"></canvas>
             </div>
         </section>
 
-        <section class="chart-section">
-
-            <div class="section-heading">
-                <div>
-                    <h2>Biểu đồ cảm biến</h2>
-                    <p>Theo dõi sự thay đổi nhiệt độ và độ ẩm</p>
-                </div>
-            </div>
-
-            <div class="chart-card">
-                <canvas id="sensorChart"></canvas>
-            </div>
-
-        </section>
-
-        <section id="history">
-
-            <div class="section-heading">
-                <div>
-                    <h2>Lịch sử dữ liệu</h2>
-                    <p>Dữ liệu lưu trong Neon PostgreSQL (đồng bộ real-time qua Socket Broadcast)</p>
-                </div>
-
-                <button class="refresh-button" id="refreshHistory">
-                    ↻ Làm mới
-                </button>
-            </div>
-
-            <div class="table-card">
-                <div class="table-wrapper">
+        <!-- LICH SU DO & LICH SU LENH BOM -->
+        <section class="grid-2">
+            <div class="card">
+                <h3>🕒 Lịch sử độ ẩm đất gần đây</h3>
+                <div class="table-wrap">
                     <table>
-                        <thead>
-                        <tr>
-                            <th>ID</th>
-                            <th>Nhiệt độ</th>
-                            <th>Độ ẩm</th>
-                            <th>LED</th>
-                            <th>Thời gian</th>
-                        </tr>
-                        </thead>
-
-                        <tbody id="historyTable">
-                        <tr>
-                            <td colspan="5" class="empty-message">
-                                Đang tải dữ liệu...
-                            </td>
-                        </tr>
-                        </tbody>
+                        <thead><tr><th>ID</th><th>Độ ẩm đất</th><th>Thời gian</th></tr></thead>
+                        <tbody id="readingsTable"><tr><td colspan="3" class="muted">Đang tải...</td></tr></tbody>
                     </table>
                 </div>
             </div>
-
+            <div class="card">
+                <h3>📝 Nhật ký điều khiển máy bơm</h3>
+                <div class="table-wrap">
+                    <table>
+                        <thead><tr><th>Mã lệnh</th><th>Người bấm</th><th>Lệnh</th><th>Trạng thái</th></tr></thead>
+                        <tbody id="commandsTable"><tr><td colspan="4" class="muted">Đang tải...</td></tr></tbody>
+                    </table>
+                </div>
+            </div>
         </section>
 
-        <footer>
-            <span>IOT SMART HOME SYSTEM - NHÓM 6</span>
-            <span>Monitoring & Control</span>
-        </footer>
+        <!-- KHU VUC QUAN TRI VIEN (ADMIN ONLY: NV1, NV4, NV5) -->
+        <section id="adminSection" class="admin-grid hidden">
+            <!-- NV1: Khai bao thiet bi -->
+            <div class="card">
+                <h3>🛠️ Khai báo thiết bị mới (NV1)</h3>
+                <form id="addDeviceForm" class="stack-form">
+                    <input id="newDeviceId" placeholder="Mã thiết bị (vd: garden02)" required>
+                    <input id="newDeviceName" placeholder="Tên vườn (vd: Vườn sân thượng)" required>
+                    <button type="submit" class="btn btn-primary">Thêm thiết bị</button>
+                </form>
+                <p id="addDeviceMsg" class="status-note"></p>
+            </div>
 
+            <!-- NV4: Doi WiFi tu xa -->
+            <div class="card">
+                <h3>📶 Đổi WiFi từ xa cho ESP8266 (NV4)</h3>
+                <p class="muted small">ESP sẽ thử mạng mới trước; nếu lỗi sẽ tự quay về mạng cũ (timeout 90s).</p>
+                <form id="wifiForm" class="stack-form">
+                    <input id="wifiSsid" placeholder="Tên WiFi mới (2.4GHz)" required>
+                    <input id="wifiPass" type="password" placeholder="Mật khẩu WiFi mới">
+                    <button type="submit" class="btn btn-primary">Gửi lệnh đổi WiFi</button>
+                </form>
+                <p id="wifiMsg" class="status-note"></p>
+            </div>
+
+            <!-- NV5: Quan ly tai khoan -->
+            <div class="card full-span">
+                <h3>👥 Quản lý tài khoản & phân quyền (NV5)</h3>
+                <form id="addUserForm" class="inline-form">
+                    <input id="newUsername" placeholder="Username mới" required>
+                    <input id="newPassword" type="password" placeholder="Mật khẩu (>=6 ký tự)" required>
+                    <select id="newUserRole">
+                        <option value="user">Người dùng (user)</option>
+                        <option value="admin">Quản trị viên (admin)</option>
+                    </select>
+                    <button type="submit" class="btn btn-primary">Tạo tài khoản</button>
+                </form>
+                <p id="addUserMsg" class="status-note"></p>
+                <div class="table-wrap">
+                    <table>
+                        <thead><tr><th>ID</th><th>Username</th><th>Quyền</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
+                        <tbody id="usersTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
     </main>
 </div>
 
