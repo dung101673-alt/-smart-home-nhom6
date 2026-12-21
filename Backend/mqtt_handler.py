@@ -291,6 +291,14 @@ def get_mqtt_debug_info():
     }
 
 
+def _wait_connected(timeout=3.0):
+    ensure_mqtt_running()
+    deadline = time.monotonic() + timeout
+    while not client.is_connected() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return client.is_connected()
+
+
 # ============================================================
 # GUI LENH BOM (CO TIMEOUT 5S - NV9) & DOI WIFI (TIMEOUT 90S - NV4)
 # ============================================================
@@ -311,7 +319,7 @@ def _on_pump_timeout(cmd_id, device_id, state):
 
 
 def send_pump_command(device_id, cmd_id, state):
-    if not client.is_connected():
+    if not _wait_connected():
         return False
 
     payload = json.dumps({"cmdId": cmd_id, "state": 1 if state else 0})
@@ -344,7 +352,7 @@ def _on_wifi_timeout(cmd_id, device_id, ssid):
 
 
 def send_wifi_change_command(device_id, cmd_id, ssid, password):
-    if not client.is_connected():
+    if not _wait_connected():
         return False
 
     payload = json.dumps({"cmdId": cmd_id, "ssid": ssid, "pass": password})
