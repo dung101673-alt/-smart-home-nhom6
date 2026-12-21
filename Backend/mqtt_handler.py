@@ -217,21 +217,35 @@ def _stale_sensor_loop():
                 })
 
 
+def _mqtt_runner():
+    global _last_mqtt_error
+    while True:
+        try:
+            print(
+                f"[MQTT] Connecting to {MQTT_HOST}:{MQTT_PORT} "
+                f"(TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
+            )
+            client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
+            client.loop_forever()
+        except Exception as err:
+            _last_mqtt_error = f"{type(err).__name__}: {err}"
+            print("[MQTT RUNNER ERROR]", _last_mqtt_error)
+            time.sleep(5)
+
+
 def start_mqtt():
     global _started
     if _started:
         return
     try:
-        print(
-            f"[MQTT] Starting async connect to {MQTT_HOST}:{MQTT_PORT} "
-            f"(TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})"
-        )
-        client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
-        client.loop_start()
-        t = threading.Thread(target=_stale_sensor_loop, daemon=True)
-        t.start()
+        mqtt_thread = threading.Thread(target=_mqtt_runner, daemon=True)
+        mqtt_thread.start()
+
+        stale_thread = threading.Thread(target=_stale_sensor_loop, daemon=True)
+        stale_thread.start()
+
         _started = True
-        print("[MQTT] Async handler & stale-sensor monitor started.")
+        print("[MQTT] Background runner & stale-sensor monitor started.")
     except Exception as err:
         print("[MQTT START ERROR]", err)
 
