@@ -1,5 +1,6 @@
 import json
 import os
+import ssl
 import threading
 import time
 import uuid
@@ -41,6 +42,7 @@ _stale_thread = None
 _client = None
 _mqtt_stage = "init"
 _last_mqtt_error = None
+_last_mqtt_log = None
 _lock = threading.Lock()
 _pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
 _pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
@@ -198,7 +200,14 @@ def on_message(client, userdata, msg):
 # MQTT CLIENT & BACKGROUND STALE MONITOR (FORK-SAFE)
 # ============================================================
 
+def on_log(client, userdata, level, buf):
+    global _last_mqtt_log
+    _last_mqtt_log = str(buf)[:160]
+
+
 def _create_client():
+    global _mqtt_stage
+    _mqtt_stage = "creating_client"
     c = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
         client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}",
@@ -208,7 +217,10 @@ def _create_client():
     c.on_connect_fail = on_connect_fail
     c.on_disconnect = on_disconnect
     c.on_message = on_message
+    c.on_log = on_log
     c.reconnect_delay_set(min_delay=1, max_delay=30)
+    if hasattr(c, "connect_timeout"):
+        c.connect_timeout = 10.0
 
     if MQTT_TRANSPORT == "websockets":
         c.ws_set_options(path=MQTT_WS_PATH)
@@ -217,7 +229,9 @@ def _create_client():
         c.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 
     if MQTT_USE_TLS:
-        c.tls_set()
+        _mqtt_stage = "tls_setup"
+        ctx = ssl.create_default_context()
+        c.tls_set_context(ctx)
 
     return c
 
@@ -238,11 +252,12 @@ def _stale_sensor_loop():
 
 def _mqtt_runner(target_pid):
     global _last_mqtt_error, _mqtt_stage, _client
+    time.sleep(0.5)  # Cho import app hoan tat truoc khi mo TLS socket
     while _started_pid == target_pid:
         try:
-            _mqtt_stage = "connecting"
             c = _create_client()
             _client = c
+            _mqtt_stage = "connecting_broker"
             print(
                 f"[MQTT] Connecting PID={target_pid} to {MQTT_HOST}:{MQTT_PORT} "
                 f"(transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
@@ -309,7 +324,8 @@ def get_mqtt_debug_info():
         "thread_alive": bool(_mqtt_thread and _mqtt_thread.is_alive()),
         "stage": _mqtt_stage,
         "connected": bool(_client is not None and _client.is_connected()),
-        "last_error": _last_mqtt_error
+        "last_error": _last_mqtt_error,
+        "last_log": _last_mqtt_log
     }
 
 
