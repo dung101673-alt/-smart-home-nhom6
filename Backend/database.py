@@ -18,7 +18,12 @@ def _get_pool():
     if not DATABASE_URL:
         raise RuntimeError("Chua cau hinh DATABASE_URL trong file .env")
     if _pool is None:
-        _pool = pool.ThreadedConnectionPool(minconn=1, maxconn=10, dsn=DATABASE_URL)
+        _pool = pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=10,
+            dsn=DATABASE_URL,
+            connect_timeout=10
+        )
     return _pool
 
 
@@ -39,7 +44,7 @@ def db_connection():
             conn_pool.putconn(conn, close=True)
         except Exception:
             pass
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
         try:
             yield conn
         finally:
