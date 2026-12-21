@@ -32,7 +32,8 @@ WIFI_TIMEOUT_SEC = 90.0
 STALE_SENSOR_SEC = 30.0
 
 _emit_fn = None
-_started = False
+_started_pid = None
+_mqtt_thread = None
 _mqtt_stage = "init"
 _last_mqtt_error = None
 _lock = threading.Lock()
@@ -246,33 +247,44 @@ def _mqtt_runner():
 
 
 def start_mqtt():
-    global _started
-    if _started:
-        return
-    try:
-        mqtt_thread = threading.Thread(target=_mqtt_runner, daemon=True)
-        mqtt_thread.start()
+    global _started_pid, _mqtt_thread
+    pid = os.getpid()
+    with _lock:
+        if _started_pid == pid and _mqtt_thread is not None and _mqtt_thread.is_alive():
+            return
+        try:
+            _mqtt_thread = threading.Thread(target=_mqtt_runner, daemon=True)
+            _mqtt_thread.start()
 
-        stale_thread = threading.Thread(target=_stale_sensor_loop, daemon=True)
-        stale_thread.start()
+            stale_thread = threading.Thread(target=_stale_sensor_loop, daemon=True)
+            stale_thread.start()
 
-        _started = True
-        print("[MQTT] Background runner & stale-sensor monitor started.")
-    except Exception as err:
-        print("[MQTT START ERROR]", err)
+            _started_pid = pid
+            print(f"[MQTT] Background runner started in PID={pid}.")
+        except Exception as err:
+            print("[MQTT START ERROR]", err)
+
+
+def ensure_mqtt_running():
+    if _started_pid != os.getpid() or _mqtt_thread is None or not _mqtt_thread.is_alive():
+        start_mqtt()
 
 
 def is_mqtt_connected():
+    ensure_mqtt_running()
     return client.is_connected()
 
 
 def get_mqtt_debug_info():
+    ensure_mqtt_running()
     return {
         "host": MQTT_HOST,
         "port": MQTT_PORT,
         "transport": MQTT_TRANSPORT,
         "tls": MQTT_USE_TLS,
         "has_auth": bool(MQTT_USERNAME),
+        "pid": os.getpid(),
+        "thread_alive": bool(_mqtt_thread and _mqtt_thread.is_alive()),
         "stage": _mqtt_stage,
         "connected": client.is_connected(),
         "last_error": _last_mqtt_error
