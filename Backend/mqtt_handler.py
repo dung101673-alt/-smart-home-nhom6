@@ -210,8 +210,8 @@ if MQTT_USERNAME:
     client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 
 if MQTT_USE_TLS:
-    client.tls_set(cert_reqs=ssl.CERT_NONE, tls_version=ssl.PROTOCOL_TLS_CLIENT)
-    client.tls_insecure_set(True)
+    # Dung cau hinh TLS mac dinh chuan cua Python 3.12 (tuong thich ca EMQX Cloud & broker.emqx.io)
+    client.tls_set()
 
 
 def _stale_sensor_loop():
@@ -238,7 +238,8 @@ def _mqtt_runner():
                 f"[MQTT] Connecting to {MQTT_HOST}:{MQTT_PORT} "
                 f"(transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
             )
-            client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
+            rc = client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
+            _mqtt_stage = f"loop_running(rc={rc})"
             client.loop_forever()
         except Exception as err:
             _mqtt_stage = "error"
