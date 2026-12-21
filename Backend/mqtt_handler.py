@@ -48,6 +48,7 @@ _pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
 _pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
 _last_sensor_ts = {}        # device_id -> monotonic timestamp
 _stale_warned = set()       # device_ids currently warned
+_known_devices = set()      # cache device_id da ton tai trong DB de giam tre Neon
 
 
 def set_socket_emitter(fn):
@@ -107,9 +108,11 @@ def on_message(client, userdata, msg):
         subtopic = "/".join(parts[2:])
         payload_text = msg.payload.decode("utf-8").strip()
 
-        # Chi xu ly thiet bi da khai bao trong DB (NV1)
-        if not get_device(device_id):
-            return
+        # Chi xu ly thiet bi da khai bao trong DB (NV1) - co cache RAM de khong bi tre 1-2s khi ACK
+        if device_id not in _known_devices:
+            if not get_device(device_id):
+                return
+            _known_devices.add(device_id)
 
         # 1. NV11: Trang thai online/offline (LWT retained)
         if subtopic == "status":
@@ -152,12 +155,15 @@ def on_message(client, userdata, msg):
         if subtopic == "pump/state":
             cmd_id = str(data.get("cmdId", "sync"))
             state = bool(int(data.get("state", 0)))
-            update_device_pump_state(device_id, state)
 
+            # Huy timer 5s NGAY LAP TUC truoc khi ghi Neon DB de khong bi timeout gia
             with _lock:
                 timer_entry = _pending_pump_timers.pop(cmd_id, None)
             if timer_entry:
                 timer_entry[0].cancel()
+
+            update_device_pump_state(device_id, state)
+            if timer_entry:
                 update_pump_command_status(cmd_id, "ack")
 
             _emit("pump_update", {
