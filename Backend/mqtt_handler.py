@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import ssl
 import threading
 import time
@@ -21,8 +22,10 @@ from database import (
 )
 
 MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io").strip()
-MQTT_PORT = int(os.getenv("MQTT_PORT", "1883").strip() or "1883")
-MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "false").strip().lower() == "true"
+MQTT_PORT = int(os.getenv("MQTT_PORT", "8084").strip() or "8084")
+MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "true").strip().lower() == "true"
+MQTT_TRANSPORT = os.getenv("MQTT_TRANSPORT", "websockets" if MQTT_PORT in (8083, 8084, 443) else "tcp").strip().lower()
+MQTT_WS_PATH = os.getenv("MQTT_WS_PATH", "/mqtt").strip()
 MQTT_USERNAME = os.getenv("MQTT_USERNAME", "").strip()
 MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "").strip()
 
@@ -32,6 +35,7 @@ STALE_SENSOR_SEC = 30.0
 
 _emit_fn = None
 _started = False
+_mqtt_stage = "init"
 _last_mqtt_error = None
 _lock = threading.Lock()
 _pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
@@ -58,15 +62,17 @@ def _emit(event_name, payload):
 # ============================================================
 
 def on_connect(client, userdata, flags, reason_code, properties):
-    global _last_mqtt_error
+    global _last_mqtt_error, _mqtt_stage
     if reason_code == 0:
         _last_mqtt_error = None
-        print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
+        _mqtt_stage = "connected"
+        print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS})")
         client.subscribe("btl/+/sensor")
         client.subscribe("btl/+/pump/state")
         client.subscribe("btl/+/wifi/result")
         client.subscribe("btl/+/status")
     else:
+        _mqtt_stage = "connect_failed"
         _last_mqtt_error = f"connect_failed:{reason_code}"
         print("[MQTT] Connection failed:", reason_code)
 
@@ -188,7 +194,8 @@ def on_message(client, userdata, msg):
 
 client = mqtt.Client(
     callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-    client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}"
+    client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}",
+    transport=MQTT_TRANSPORT
 )
 client.on_connect = on_connect
 client.on_connect_fail = on_connect_fail
@@ -196,11 +203,15 @@ client.on_disconnect = on_disconnect
 client.on_message = on_message
 client.reconnect_delay_set(min_delay=1, max_delay=30)
 
+if MQTT_TRANSPORT == "websockets":
+    client.ws_set_options(path=MQTT_WS_PATH)
+
 if MQTT_USERNAME:
     client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 
 if MQTT_USE_TLS:
-    client.tls_set(cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+    client.tls_set(cert_reqs=ssl.CERT_NONE, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+    client.tls_insecure_set(True)
 
 
 def _stale_sensor_loop():
@@ -218,16 +229,19 @@ def _stale_sensor_loop():
 
 
 def _mqtt_runner():
-    global _last_mqtt_error
+    global _last_mqtt_error, _mqtt_stage
+    socket.setdefaulttimeout(10)
     while True:
         try:
+            _mqtt_stage = "connecting"
             print(
                 f"[MQTT] Connecting to {MQTT_HOST}:{MQTT_PORT} "
-                f"(TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
+                f"(transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
             )
             client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
             client.loop_forever()
         except Exception as err:
+            _mqtt_stage = "error"
             _last_mqtt_error = f"{type(err).__name__}: {err}"
             print("[MQTT RUNNER ERROR]", _last_mqtt_error)
             time.sleep(5)
@@ -258,8 +272,10 @@ def get_mqtt_debug_info():
     return {
         "host": MQTT_HOST,
         "port": MQTT_PORT,
+        "transport": MQTT_TRANSPORT,
         "tls": MQTT_USE_TLS,
         "has_auth": bool(MQTT_USERNAME),
+        "stage": _mqtt_stage,
         "connected": client.is_connected(),
         "last_error": _last_mqtt_error
     }
