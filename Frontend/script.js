@@ -271,6 +271,10 @@ function connectSocket() {
         withCredentials: true
     });
 
+    // MỚI: mỗi lần kết nối hoặc nối lại thì tải bù dữ liệu
+    socket.on("connect", () => loadDevices().catch(console.error));
+    socket.on("connect_error", (e) => console.error("Socket lỗi:", e.message));
+
     socket.on("sensor_update", (record) => {
         if (record.device_id !== currentDeviceId) return;
         hideWarning();
@@ -279,6 +283,15 @@ function connectSocket() {
         if (readingsCache.length > 60) readingsCache.length = 60;
         renderChart();
         renderReadingsTable();
+
+        // MỚI: có dữ liệu nghĩa là thiết bị đang Online
+        $("deviceStatusBadge").textContent = "Online";
+        $("deviceStatusBadge").className = "badge online";
+
+        // MỚI: cập nhật Min / TB / Max / Số mẫu
+        api(`/api/devices/${currentDeviceId}/readings?range=${$("rangeSelect").value}&limit=1`)
+            .then((r) => renderStats(r.stats))
+            .catch(console.error);
     });
 
     socket.on("pump_update", (data) => {
@@ -314,7 +327,6 @@ function connectSocket() {
             : `❌ Đổi WiFi thất bại (${data.status}): ${data.error || "ESP đã quay về mạng cũ"}`;
     });
 }
-
 // ============================================================
 // 6. QUAN TRI VIEN: NV1 (THEM THIET BI), NV4 (DOI WIFI), NV5 (USERS)
 // ============================================================
