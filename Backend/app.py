@@ -1,368 +1,444 @@
-import json
+import encodings.idna  # noqa: F401 - preload idna codec for werkzeug/gunicorn
 import os
-import threading
-import time
+import re
 import uuid
+from functools import wraps
 from pathlib import Path
 
-import paho.mqtt.client as mqtt
-from dotenv import load_dotenv
-
-load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
+from flask import Flask, jsonify, request, session, send_from_directory
+from flask_cors import CORS
+from flask_socketio import SocketIO
 
 from database import (
+    init_database,
+    authenticate_user,
+    get_user_by_id,
+    list_users,
+    create_user,
+    set_user_active,
+    list_devices,
     get_device,
-    insert_reading,
-    update_device_status,
-    update_device_pump_state,
+    create_device,
+    get_latest_reading,
+    get_readings_and_stats,
+    create_pump_command,
     update_pump_command_status,
+    list_pump_commands,
+    create_wifi_request,
     update_wifi_request_status
 )
 
-MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io").strip()
-MQTT_PORT = int(os.getenv("MQTT_PORT", "8084").strip() or "8084")
-MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "true").strip().lower() == "true"
-MQTT_TRANSPORT = os.getenv("MQTT_TRANSPORT", "websockets" if MQTT_PORT in (8083, 8084, 443) else "tcp").strip().lower()
-MQTT_WS_PATH = os.getenv("MQTT_WS_PATH", "/mqtt").strip()
-MQTT_USERNAME = os.getenv("MQTT_USERNAME", "").strip()
-MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "").strip()
-
-PUMP_TIMEOUT_SEC = 5.0
-WIFI_TIMEOUT_SEC = 90.0
-STALE_SENSOR_SEC = 30.0
-
-_emit_fn = None
-_started_pid = None
-_mqtt_thread = None
-_mqtt_stage = "init"
-_last_mqtt_error = None
-_lock = threading.Lock()
-_pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
-_pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
-_last_sensor_ts = {}        # device_id -> monotonic timestamp
-_stale_warned = set()       # device_ids currently warned
-
-
-def set_socket_emitter(fn):
-    global _emit_fn
-    _emit_fn = fn
-
-
-def _emit(event_name, payload):
-    if _emit_fn:
-        try:
-            _emit_fn(event_name, payload)
-        except Exception as err:
-            print(f"[SOCKET EMIT ERROR] {event_name}: {err}")
-
-
-# ============================================================
-# MQTT CALLBACKS (SUBSCRIBE WILDCARD btl/+/...)
-# ============================================================
-
-def on_connect(client, userdata, flags, reason_code, properties):
-    global _last_mqtt_error, _mqtt_stage
-    if reason_code == 0:
-        _last_mqtt_error = None
-        _mqtt_stage = "connected"
-        print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS})")
-        client.subscribe("btl/+/sensor")
-        client.subscribe("btl/+/pump/state")
-        client.subscribe("btl/+/wifi/result")
-        client.subscribe("btl/+/status")
-    else:
-        _mqtt_stage = "connect_failed"
-        _last_mqtt_error = f"connect_failed:{reason_code}"
-        print("[MQTT] Connection failed:", reason_code)
-
-
-def on_connect_fail(client, userdata):
-    global _last_mqtt_error
-    _last_mqtt_error = f"tcp_connect_failed:{MQTT_HOST}:{MQTT_PORT}"
-    print(f"[MQTT] Connect fail (TCP/TLS): {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
-
-
-def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
-    global _last_mqtt_error
-    _last_mqtt_error = f"disconnected:{reason_code}"
-    print("[MQTT] Disconnected:", reason_code)
-
-
-def on_message(client, userdata, msg):
-    try:
-        parts = msg.topic.split("/")
-        if len(parts) < 3 or parts[0] != "btl":
-            return
-
-        device_id = parts[1]
-        subtopic = "/".join(parts[2:])
-        payload_text = msg.payload.decode("utf-8").strip()
-
-        # Chi xu ly thiet bi da khai bao trong DB (NV1)
-        if not get_device(device_id):
-            return
-
-        # 1. NV11: Trang thai online/offline (LWT retained)
-        if subtopic == "status":
-            status = "online" if payload_text == "online" else "offline"
-            updated = update_device_status(device_id, status)
-            if status == "online":
-                _last_sensor_ts[device_id] = time.monotonic()
-                _stale_warned.discard(device_id)
-            else:
-                _last_sensor_ts.pop(device_id, None)
-                _stale_warned.discard(device_id)
-            if updated:
-                _emit("device_status", updated)
-            return
-
-        data = json.loads(payload_text)
-
-        # 2. NV7 & NV13: Du lieu cam bien do am dat
-        if subtopic == "sensor":
-            _last_sensor_ts[device_id] = time.monotonic()
-            _stale_warned.discard(device_id)
-
-            if data.get("error") is True or data.get("soil") is None:
-                _emit("sensor_warning", {
-                    "device_id": device_id,
-                    "type": "sensor_error",
-                    "message": "Cam bien do am dat bi loi hoac dut day!"
-                })
-                return
-
-            soil = float(data["soil"])
-            if not 0.0 <= soil <= 100.0:
-                return
-
-            record = insert_reading(device_id, soil)
-            _emit("sensor_update", record)
-            return
-
-        # 3. NV9 & NV12: Phan hoi trang thai thuc cua may bom
-        if subtopic == "pump/state":
-            cmd_id = str(data.get("cmdId", "sync"))
-            state = bool(int(data.get("state", 0)))
-            update_device_pump_state(device_id, state)
-
-            with _lock:
-                timer_entry = _pending_pump_timers.pop(cmd_id, None)
-            if timer_entry:
-                timer_entry[0].cancel()
-                update_pump_command_status(cmd_id, "ack")
-
-            _emit("pump_update", {
-                "device_id": device_id,
-                "cmd_id": cmd_id,
-                "state": state,
-                "status": "ack" if cmd_id not in ("sync", "auto") else cmd_id
-            })
-            return
-
-        # 4. NV4: Ket qua doi WiFi tu xa
-        if subtopic == "wifi/result":
-            cmd_id = str(data.get("cmdId", ""))
-            ok = bool(data.get("ok", False))
-            err_msg = data.get("error", "")
-
-            with _lock:
-                timer_entry = _pending_wifi_timers.pop(cmd_id, None)
-            ssid = None
-            if timer_entry:
-                timer_entry[0].cancel()
-                ssid = timer_entry[2]
-
-            status = "ok" if ok else "failed"
-            update_wifi_request_status(cmd_id, status, device_id=device_id, ssid=ssid)
-            _emit("wifi_result", {
-                "device_id": device_id,
-                "cmd_id": cmd_id,
-                "ok": ok,
-                "status": status,
-                "ssid": ssid,
-                "error": err_msg
-            })
-
-    except Exception as error:
-        print("[MQTT MESSAGE ERROR]", error)
-
-
-# ============================================================
-# MQTT CLIENT & BACKGROUND STALE MONITOR
-# ============================================================
-
-client = mqtt.Client(
-    callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-    client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}",
-    transport=MQTT_TRANSPORT
+from mqtt_handler import (
+    ensure_mqtt_running,
+    is_mqtt_connected,
+    get_mqtt_debug_info,
+    set_socket_emitter,
+    send_pump_command,
+    send_wifi_change_command
 )
-client.on_connect = on_connect
-client.on_connect_fail = on_connect_fail
-client.on_disconnect = on_disconnect
-client.on_message = on_message
-client.reconnect_delay_set(min_delay=1, max_delay=30)
 
-if MQTT_TRANSPORT == "websockets":
-    client.ws_set_options(path=MQTT_WS_PATH)
+# ============================================================
+# FLASK & SOCKET.IO CONFIGURATION
+# ============================================================
 
-if MQTT_USERNAME:
-    client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "Frontend"
+DEVICE_ID_REGEX = re.compile(r"^[a-z0-9_-]{3,32}$")
 
-if MQTT_USE_TLS:
-    # Dung cau hinh TLS mac dinh chuan cua Python 3.12 (tuong thich ca EMQX Cloud & broker.emqx.io)
-    client.tls_set()
+app = Flask(__name__)
+app.secret_key = os.getenv("SECRET_KEY", "smart-garden-dev-secret-change-me")
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+if os.getenv("RENDER") or os.getenv("COOKIE_SAMESITE_NONE", "").lower() == "true":
+    app.config["SESSION_COOKIE_SAMESITE"] = "None"
+    app.config["SESSION_COOKIE_SECURE"] = True
+else:
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
+ALLOWED_ORIGINS = [
+    "https://dung101673-alt.github.io",
+    "https://nguyenhoangan28.github.io",
+    "https://smart-home-nhom6-djkq.onrender.com",
+    "http://127.0.0.1:5000",
+    "http://localhost:5000"
+]
+CORS(app, supports_credentials=True, origins=ALLOWED_ORIGINS)
 
-def _stale_sensor_loop():
-    while True:
-        time.sleep(5)
-        now = time.monotonic()
-        for dev_id, last_ts in list(_last_sensor_ts.items()):
-            if now - last_ts >= STALE_SENSOR_SEC and dev_id not in _stale_warned:
-                _stale_warned.add(dev_id)
-                _emit("sensor_warning", {
-                    "device_id": dev_id,
-                    "type": "stale",
-                    "message": "Thiet bi online nhung qua 30 giay khong co du lieu do (kiem tra UART/Arduino)."
-                })
+socketio = SocketIO(
+    app,
+    cors_allowed_origins="*",
+    async_mode="threading"
+)
 
-
-def _mqtt_runner():
-    global _last_mqtt_error, _mqtt_stage
-    while True:
-        try:
-            _mqtt_stage = "connecting"
-            print(
-                f"[MQTT] Connecting to {MQTT_HOST}:{MQTT_PORT} "
-                f"(transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
-            )
-            rc = client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
-            _mqtt_stage = f"loop_running(rc={rc})"
-            client.loop_forever()
-        except Exception as err:
-            _mqtt_stage = "error"
-            _last_mqtt_error = f"{type(err).__name__}: {err}"
-            print("[MQTT RUNNER ERROR]", _last_mqtt_error)
-            time.sleep(5)
-
-
-def start_mqtt():
-    global _started_pid, _mqtt_thread
-    pid = os.getpid()
-    with _lock:
-        if _started_pid == pid and _mqtt_thread is not None and _mqtt_thread.is_alive():
-            return
-        try:
-            _mqtt_thread = threading.Thread(target=_mqtt_runner, daemon=True)
-            _mqtt_thread.start()
-
-            stale_thread = threading.Thread(target=_stale_sensor_loop, daemon=True)
-            stale_thread.start()
-
-            _started_pid = pid
-            print(f"[MQTT] Background runner started in PID={pid}.")
-        except Exception as err:
-            print("[MQTT START ERROR]", err)
-
-
-def ensure_mqtt_running():
-    if _started_pid != os.getpid() or _mqtt_thread is None or not _mqtt_thread.is_alive():
-        start_mqtt()
-
-
-def is_mqtt_connected():
-    ensure_mqtt_running()
-    return client.is_connected()
-
-
-def get_mqtt_debug_info():
-    ensure_mqtt_running()
-    return {
-        "host": MQTT_HOST,
-        "port": MQTT_PORT,
-        "transport": MQTT_TRANSPORT,
-        "tls": MQTT_USE_TLS,
-        "has_auth": bool(MQTT_USERNAME),
-        "pid": os.getpid(),
-        "thread_alive": bool(_mqtt_thread and _mqtt_thread.is_alive()),
-        "stage": _mqtt_stage,
-        "connected": client.is_connected(),
-        "last_error": _last_mqtt_error
-    }
-
-
-def _wait_connected(timeout=3.0):
-    ensure_mqtt_running()
-    deadline = time.monotonic() + timeout
-    while not client.is_connected() and time.monotonic() < deadline:
-        time.sleep(0.1)
-    return client.is_connected()
+set_socket_emitter(lambda event, data: socketio.emit(event, data))
 
 
 # ============================================================
-# GUI LENH BOM (CO TIMEOUT 5S - NV9) & DOI WIFI (TIMEOUT 90S - NV4)
+# AUTH & ROLE DECORATORS (NV5, NV6)
 # ============================================================
 
-def _on_pump_timeout(cmd_id, device_id, state):
-    with _lock:
-        entry = _pending_pump_timers.pop(cmd_id, None)
-    if not entry:
-        return
-    update_pump_command_status(cmd_id, "timeout")
-    _emit("pump_update", {
-        "device_id": device_id,
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        user_id = session.get("user_id")
+        if not user_id:
+            return jsonify({"success": False, "error": "Chua dang nhap"}), 401
+        user = get_user_by_id(user_id)
+        if not user or not user["active"]:
+            session.clear()
+            return jsonify({"success": False, "error": "Tai khoan da bi khoa"}), 403
+        request.current_user = user
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def admin_required(fn):
+    @wraps(fn)
+    @login_required
+    def wrapper(*args, **kwargs):
+        if request.current_user["role"] != "admin":
+            return jsonify({"success": False, "error": "Chi Quan tri vien moi co quyen nay"}), 403
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+# ============================================================
+# PHUC VU GIAO DIEN WEB (HTTP GET -> index.html)
+# ============================================================
+
+@app.route("/", methods=["GET"])
+def serve_index():
+    return send_from_directory(FRONTEND_DIR, "index.html")
+
+
+@app.route("/style.css", methods=["GET"])
+def serve_css():
+    return send_from_directory(FRONTEND_DIR, "style.css")
+
+
+@app.route("/script.js", methods=["GET"])
+def serve_js():
+    return send_from_directory(FRONTEND_DIR, "script.js")
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    return jsonify({
+        "success": True,
+        "system": "SMART GARDEN IOT",
+        "mqtt_connected": is_mqtt_connected(),
+        "mqtt": get_mqtt_debug_info()
+    }), 200
+
+
+@app.route("/api/mqtt-test", methods=["GET"])
+def mqtt_network_test():
+    import socket as _sock
+    import ssl as _ssl
+    import time as _time
+    info = get_mqtt_debug_info()
+    host = info["host"]
+    port = info["port"]
+    out = {"host": host, "port": port, "tls": info["tls"], "steps": []}
+    t0 = _time.monotonic()
+    try:
+        ip = _sock.gethostbyname(host)
+        out["steps"].append(f"dns_ok:{ip} ({round(_time.monotonic()-t0,2)}s)")
+        s = _sock.create_connection((ip, port), timeout=5)
+        out["steps"].append(f"tcp_ok ({round(_time.monotonic()-t0,2)}s)")
+        if info["tls"]:
+            ctx = _ssl.create_default_context()
+            ss = ctx.wrap_socket(s, server_hostname=host)
+            out["steps"].append(f"tls_ok:{ss.version()} ({round(_time.monotonic()-t0,2)}s)")
+            ss.close()
+        else:
+            s.close()
+        out["ok"] = True
+    except Exception as e:
+        out["ok"] = False
+        out["error"] = f"{type(e).__name__}: {e}"
+        out["elapsed"] = round(_time.monotonic() - t0, 2)
+    return jsonify(out), 200
+
+
+# ============================================================
+# AUTH API (NV6)
+# ============================================================
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+
+    if not username or not password:
+        return jsonify({"success": False, "error": "Vui long nhap ten dang nhap va mat khau"}), 400
+
+    user = authenticate_user(username, password)
+    if not user:
+        return jsonify({"success": False, "error": "Sai tai khoan, mat khau hoac tai khoan bi khoa"}), 401
+
+    session["user_id"] = user["id"]
+    return jsonify({"success": True, "user": user}), 200
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    session.clear()
+    return jsonify({"success": True}), 200
+
+
+@app.route("/api/me", methods=["GET"])
+def api_me():
+    user_id = session.get("user_id")
+    if not user_id:
+        return jsonify({"success": False, "user": None}), 200
+    user = get_user_by_id(user_id)
+    if not user or not user["active"]:
+        session.clear()
+        return jsonify({"success": False, "user": None}), 200
+    return jsonify({"success": True, "user": user}), 200
+
+
+# ============================================================
+# USER MANAGEMENT API (NV5 - ADMIN ONLY)
+# ============================================================
+
+@app.route("/api/users", methods=["GET"])
+@admin_required
+def api_list_users():
+    return jsonify({"success": True, "data": list_users()}), 200
+
+
+@app.route("/api/users", methods=["POST"])
+@admin_required
+def api_create_user():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    role = str(data.get("role", "user")).strip().lower()
+
+    if not re.match(r"^[a-zA-Z0-9_.-]{3,32}$", username):
+        return jsonify({"success": False, "error": "Username phai tu 3-32 ky tu (chu, so, _, ., -)"}), 400
+    if len(password) < 6:
+        return jsonify({"success": False, "error": "Mat khau phai tu 6 ky tu tro len"}), 400
+    if role not in ("admin", "user"):
+        return jsonify({"success": False, "error": "Role chi nhan admin hoac user"}), 400
+
+    created = create_user(username, password, role)
+    if not created:
+        return jsonify({"success": False, "error": "Username da ton tai"}), 409
+
+    return jsonify({"success": True, "data": created}), 201
+
+
+@app.route("/api/users/<int:target_id>", methods=["PATCH"])
+@admin_required
+def api_toggle_user(target_id):
+    if target_id == request.current_user["id"]:
+        return jsonify({"success": False, "error": "Khong the tu khoa tai khoan cua chinh minh"}), 400
+
+    data = request.get_json(silent=True) or {}
+    if "active" not in data:
+        return jsonify({"success": False, "error": "Thieu truong active"}), 400
+
+    updated = set_user_active(target_id, bool(data["active"]))
+    if not updated:
+        return jsonify({"success": False, "error": "Khong tim thay tai khoan"}), 404
+
+    return jsonify({"success": True, "data": updated}), 200
+
+
+# ============================================================
+# DEVICE API (NV1, NV7, NV8, NV10)
+# ============================================================
+
+@app.route("/api/devices", methods=["GET"])
+@login_required
+def api_list_devices():
+    return jsonify({"success": True, "data": list_devices()}), 200
+
+
+@app.route("/api/devices", methods=["POST"])
+@admin_required
+def api_create_device():
+    data = request.get_json(silent=True) or {}
+    device_id = str(data.get("device_id", "")).strip()
+    name = str(data.get("name", "")).strip()
+
+    if not DEVICE_ID_REGEX.match(device_id):
+        return jsonify({
+            "success": False,
+            "error": "Ma thiet bi khong hop le (chi dung chu thuong, so, -, _; khong dung /, +, #)"
+        }), 400
+    if not name:
+        return jsonify({"success": False, "error": "Thieu ten thiet bi"}), 400
+
+    created = create_device(device_id, name)
+    if not created:
+        return jsonify({"success": False, "error": "Ma thiet bi da ton tai"}), 409
+
+    return jsonify({
+        "success": True,
+        "data": created,
+        "topic_base": f"btl/{device_id}"
+    }), 201
+
+
+@app.route("/api/devices/<device_id>/latest", methods=["GET"])
+@login_required
+def api_device_latest(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    reading = get_latest_reading(device_id)
+    return jsonify({"success": True, "device": device, "reading": reading}), 200
+
+
+@app.route("/api/devices/<device_id>/readings", methods=["GET"])
+@login_required
+def api_device_readings(device_id):
+    if not get_device(device_id):
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    range_key = request.args.get("range", "24h")
+    limit = request.args.get("limit", default=60, type=int)
+    limit = max(1, min(limit or 60, 500))
+
+    records, stats = get_readings_and_stats(device_id, range_key=range_key, limit=limit)
+    return jsonify({
+        "success": True,
+        "range": range_key,
+        "stats": stats,
+        "data": records
+    }), 200
+
+
+@app.route("/api/devices/<device_id>/commands", methods=["GET"])
+@login_required
+def api_device_commands(device_id):
+    if not get_device(device_id):
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+    return jsonify({"success": True, "data": list_pump_commands(device_id)}), 200
+
+
+# ============================================================
+# PUMP CONTROL (NV9 - CO cmdId VA TIMEOUT 5 GIAY)
+# ============================================================
+
+@app.route("/api/devices/<device_id>/pump", methods=["POST"])
+@login_required
+def api_control_pump(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "state" not in data:
+        return jsonify({"success": False, "error": "Thieu truong state (0 hoac 1)"}), 400
+
+    raw_state = data["state"]
+    if isinstance(raw_state, bool):
+        state = raw_state
+    elif isinstance(raw_state, int) and raw_state in (0, 1):
+        state = bool(raw_state)
+    elif isinstance(raw_state, str) and raw_state.strip().lower() in ("1", "on", "true", "0", "off", "false"):
+        state = raw_state.strip().lower() in ("1", "on", "true")
+    else:
+        return jsonify({"success": False, "error": "State khong hop le"}), 400
+
+    cmd_id = "p_" + uuid.uuid4().hex[:8]
+    create_pump_command(cmd_id, device_id, request.current_user["id"], state)
+
+    if not send_pump_command(device_id, cmd_id, state):
+        update_pump_command_status(cmd_id, "failed")
+        return jsonify({"success": False, "error": "Broker MQTT chua ket noi"}), 503
+
+    return jsonify({
+        "success": True,
         "cmd_id": cmd_id,
         "state": state,
-        "status": "timeout",
-        "error": "Qua 5 giay khong nhan duoc phan hoi tu thiet bi!"
-    })
+        "status": "pending"
+    }), 202
 
 
-def send_pump_command(device_id, cmd_id, state):
-    if not _wait_connected():
-        return False
+# ============================================================
+# REMOTE WIFI CHANGE (NV4 - ADMIN ONLY, TIMEOUT 90S)
+# ============================================================
 
-    payload = json.dumps({"cmdId": cmd_id, "state": 1 if state else 0})
-    result = client.publish(f"btl/{device_id}/pump/set", payload, qos=1)
-    if result.rc != mqtt.MQTT_ERR_SUCCESS:
-        return False
+@app.route("/api/devices/<device_id>/wifi", methods=["POST"])
+@admin_required
+def api_change_wifi(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
 
-    timer = threading.Timer(PUMP_TIMEOUT_SEC, _on_pump_timeout, args=(cmd_id, device_id, bool(state)))
-    timer.daemon = True
-    with _lock:
-        _pending_pump_timers[cmd_id] = (timer, device_id, bool(state))
-    timer.start()
-    return True
+    data = request.get_json(silent=True) or {}
+    ssid = str(data.get("ssid", "")).strip()
+    password = str(data.get("password", ""))
 
+    if not ssid:
+        return jsonify({"success": False, "error": "Vui long nhap ten WiFi moi (SSID)"}), 400
 
-def _on_wifi_timeout(cmd_id, device_id, ssid):
-    with _lock:
-        entry = _pending_wifi_timers.pop(cmd_id, None)
-    if not entry:
-        return
-    update_wifi_request_status(cmd_id, "timeout")
-    _emit("wifi_result", {
-        "device_id": device_id,
+    cmd_id = "w_" + uuid.uuid4().hex[:8]
+    create_wifi_request(cmd_id, device_id, ssid)
+
+    if not send_wifi_change_command(device_id, cmd_id, ssid, password):
+        update_wifi_request_status(cmd_id, "failed")
+        return jsonify({"success": False, "error": "Broker MQTT chua ket noi"}), 503
+
+    return jsonify({
+        "success": True,
         "cmd_id": cmd_id,
-        "ok": False,
-        "status": "timeout",
         "ssid": ssid,
-        "error": "Qua 90 giay khong nhan duoc ket qua doi WiFi!"
-    })
+        "status": "pending"
+    }), 202
 
 
-def send_wifi_change_command(device_id, cmd_id, ssid, password):
-    if not _wait_connected():
-        return False
+# ============================================================
+# MQTT: CHI KHOI DONG TRONG TIEN TRINH DANG PHUC VU REQUEST
+# (tranh Gunicorn --preload ket noi MQTT o tien trinh cha)
+# ============================================================
 
-    payload = json.dumps({"cmdId": cmd_id, "ssid": ssid, "pass": password})
-    result = client.publish(f"btl/{device_id}/wifi/set", payload, qos=1, retain=False)
-    if result.rc != mqtt.MQTT_ERR_SUCCESS:
-        return False
+@app.before_request
+def start_mqtt_in_worker():
+    ensure_mqtt_running()
 
-    timer = threading.Timer(WIFI_TIMEOUT_SEC, _on_wifi_timeout, args=(cmd_id, device_id, ssid))
-    timer.daemon = True
-    with _lock:
-        _pending_wifi_timers[cmd_id] = (timer, device_id, ssid)
-    timer.start()
-    return True
+
+# ============================================================
+# SOCKET.IO EVENTS
+# ============================================================
+
+@socketio.on("connect")
+def on_socket_connect():
+    print("[SOCKET] Client connected:", request.sid)
+
+
+@socketio.on("disconnect")
+def on_socket_disconnect():
+    print("[SOCKET] Client disconnected:", request.sid)
+
+
+# ============================================================
+# INITIALIZE SERVICES
+# ============================================================
+
+_initialized = False
+
+
+def initialize_services():
+    global _initialized
+    if _initialized:
+        return
+    try:
+        init_database()
+    except Exception as err:
+        print("[DB INIT WARNING]", err)
+    _initialized = True
+
+
+initialize_services()
+
+if __name__ == "__main__":
+    ensure_mqtt_running()  # chay local: nhan du lieu ngay, khong cho request
+    port = int(os.environ.get("PORT", 5000))
+    socketio.run(app, host="0.0.0.0", port=port, debug=False, allow_unsafe_werkzeug=True)
