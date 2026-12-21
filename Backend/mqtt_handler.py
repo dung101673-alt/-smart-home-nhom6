@@ -1,7 +1,5 @@
 import json
 import os
-import socket
-import ssl
 import threading
 import time
 import uuid
@@ -230,7 +228,6 @@ def _stale_sensor_loop():
 
 def _mqtt_runner():
     global _last_mqtt_error, _mqtt_stage
-    socket.setdefaulttimeout(10)
     while True:
         try:
             _mqtt_stage = "connecting"
