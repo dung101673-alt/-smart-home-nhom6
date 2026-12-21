@@ -19,6 +19,7 @@ from database import (
     list_devices,
     get_device,
     create_device,
+    update_device_auto_config,
     get_latest_reading,
     get_readings_and_stats,
     create_pump_command,
@@ -34,6 +35,8 @@ from mqtt_handler import (
     is_mqtt_connected,
     get_mqtt_debug_info,
     set_socket_emitter,
+    sync_device_auto_cache,
+    evaluate_auto_watering,
     send_pump_command,
     send_wifi_change_command
 )
@@ -322,6 +325,15 @@ def api_control_pump(device_id):
     else:
         return jsonify({"success": False, "error": "State khong hop le"}), 400
 
+    # Khi nguoi dung bam THU CONG, tu dong chuyen sang che do MANUAL de tranh xung dot voi AUTO
+    if device.get("auto_mode"):
+        updated_dev = update_device_auto_config(
+            device_id, False, device.get("min_moisture", 30.0), device.get("max_moisture", 65.0)
+        )
+        if updated_dev:
+            sync_device_auto_cache(updated_dev)
+            socketio.emit("auto_config_update", updated_dev)
+
     cmd_id = "p_" + uuid.uuid4().hex[:8]
     create_pump_command(cmd_id, device_id, request.current_user["id"], state)
 
@@ -335,6 +347,43 @@ def api_control_pump(device_id):
         "state": state,
         "status": "pending"
     }), 202
+
+
+# ============================================================
+# AUTO WATERING CONFIG (CHE DO TU DONG HYSTERESIS 2 NGUONG)
+# ============================================================
+
+@app.route("/api/devices/<device_id>/auto", methods=["PATCH"])
+@login_required
+def api_update_auto_config(device_id):
+    device = get_device(device_id)
+    if not device:
+        return jsonify({"success": False, "error": "Khong tim thay thiet bi"}), 404
+
+    data = request.get_json(silent=True) or {}
+    auto_mode = bool(data.get("auto_mode", device.get("auto_mode", False)))
+    try:
+        min_moisture = float(data.get("min_moisture", device.get("min_moisture", 30.0)))
+        max_moisture = float(data.get("max_moisture", device.get("max_moisture", 65.0)))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": "Nguong do am phai la so hop le"}), 400
+
+    if not (0.0 <= min_moisture <= 95.0) or not (5.0 <= max_moisture <= 100.0):
+        return jsonify({"success": False, "error": "Nguong do am phai nam trong khoang 0% - 100%"}), 400
+    if max_moisture < min_moisture + 5.0:
+        return jsonify({"success": False, "error": "Nguong TAT phai lon hon nguong BAT it nhat 5% (Hysteresis)"}), 400
+
+    updated = update_device_auto_config(device_id, auto_mode, min_moisture, max_moisture)
+    sync_device_auto_cache(updated)
+    socketio.emit("auto_config_update", updated)
+
+    # Neu vua bat che do AUTO, danh gia ngay theo gia tri do am moi nhat
+    if auto_mode:
+        latest = get_latest_reading(device_id)
+        if latest and latest.get("soil_moisture") is not None:
+            evaluate_auto_watering(device_id, float(latest["soil_moisture"]))
+
+    return jsonify({"success": True, "device": updated}), 200
 
 
 # ============================================================

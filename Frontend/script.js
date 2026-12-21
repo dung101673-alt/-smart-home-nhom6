@@ -195,6 +195,25 @@ function renderDeviceMeta(device) {
     $("deviceStatusBadge").textContent = isOnline ? "Online" : "Offline";
     $("deviceStatusBadge").className = `badge ${isOnline ? "online" : "offline"}`;
     renderPumpBadge(Boolean(device.pump_state));
+    renderAutoConfig(device);
+}
+
+function renderAutoConfig(device) {
+    if (!device) return;
+    const isAuto = Boolean(device.auto_mode);
+    const toggle = $("autoModeToggle");
+    if (toggle) toggle.checked = isAuto;
+    const badge = $("autoModeBadge");
+    if (badge) {
+        badge.textContent = isAuto ? "TỰ ĐỘNG" : "THỦ CÔNG";
+        badge.className = `badge ${isAuto ? "auto" : "off"}`;
+    }
+    if (device.min_moisture !== undefined && $("minMoistureInput")) {
+        $("minMoistureInput").value = Math.round(Number(device.min_moisture));
+    }
+    if (device.max_moisture !== undefined && $("maxMoistureInput")) {
+        $("maxMoistureInput").value = Math.round(Number(device.max_moisture));
+    }
 }
 
 function renderSoil(value, recordedAt) {
@@ -283,6 +302,34 @@ async function sendPump(state) {
 $("pumpOnBtn").addEventListener("click", () => sendPump(true));
 $("pumpOffBtn").addEventListener("click", () => sendPump(false));
 
+async function saveAutoConfig() {
+    if (!currentDeviceId) return;
+    const autoMode = $("autoModeToggle").checked;
+    const minM = Number($("minMoistureInput").value);
+    const maxM = Number($("maxMoistureInput").value);
+    $("autoMessage").textContent = "Đang lưu cấu hình tự động...";
+    try {
+        const res = await api(`/api/devices/${currentDeviceId}/auto`, {
+            method: "PATCH",
+            body: JSON.stringify({
+                auto_mode: autoMode,
+                min_moisture: minM,
+                max_moisture: maxM
+            })
+        });
+        renderAutoConfig(res.device);
+        $("autoMessage").textContent = autoMode
+            ? `✅ Đã BẬT chế độ TỰ ĐỘNG (Bật < ${minM}%, Tắt ≥ ${maxM}%).`
+            : "✅ Đã chuyển về chế độ THỦ CÔNG.";
+    } catch (err) {
+        $("autoMessage").textContent = "❌ " + err.message;
+        refreshCurrentDevice().catch(() => {});
+    }
+}
+
+$("autoModeToggle").addEventListener("change", saveAutoConfig);
+$("saveAutoBtn").addEventListener("click", saveAutoConfig);
+
 // ============================================================
 // 5. SOCKET.IO BROADCAST (NV8, NV9, NV11, NV13)
 // ============================================================
@@ -346,6 +393,14 @@ function connectSocket() {
         const isOnline = data.status === "online";
         $("deviceStatusBadge").textContent = isOnline ? "Online" : "Offline";
         $("deviceStatusBadge").className = `badge ${isOnline ? "online" : "offline"}`;
+    });
+
+    socket.on("auto_config_update", (data) => {
+        if (data.device_id !== currentDeviceId) return;
+        renderAutoConfig(data);
+        $("autoMessage").textContent = data.auto_mode
+            ? `🤖 Đang bật TỰ ĐỘNG (Bật < ${data.min_moisture}%, Tắt ≥ ${data.max_moisture}%).`
+            : "✋ Đã chuyển sang chế độ THỦ CÔNG.";
     });
 
     socket.on("sensor_warning", (data) => {

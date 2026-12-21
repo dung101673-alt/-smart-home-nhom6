@@ -76,6 +76,27 @@
                     <button id="pumpOffBtn" class="btn btn-danger">TẮT BƠM</button>
                 </div>
                 <p id="pumpMessage" class="status-note">Chọn nút để điều khiển máy bơm.</p>
+
+                <div class="auto-box">
+                    <div class="auto-head">
+                        <label class="auto-switch">
+                            <input type="checkbox" id="autoModeToggle">
+                            <span>🤖 Chế độ tưới tự động (AUTO)</span>
+                        </label>
+                        <span id="autoModeBadge" class="badge off">THỦ CÔNG</span>
+                    </div>
+                    <p class="muted small">Nguyên lý Hysteresis 2 ngưỡng (tránh đóng/ngắt Relay liên tục):</p>
+                    <div class="auto-grid">
+                        <label>Bật bơm khi &lt; (%)
+                            <input type="number" id="minMoistureInput" min="0" max="95" step="1" value="30">
+                        </label>
+                        <label>Tắt bơm khi &ge; (%)
+                            <input type="number" id="maxMoistureInput" min="5" max="100" step="1" value="65">
+                        </label>
+                        <button type="button" id="saveAutoBtn" class="btn btn-primary">Lưu ngưỡng</button>
+                    </div>
+                    <p id="autoMessage" class="status-note"></p>
+                </div>
             </div>
         </section>
 

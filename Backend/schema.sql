@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS devices (
     name VARCHAR(120) NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'offline' CHECK (status IN ('online', 'offline')),
     pump_state BOOLEAN NOT NULL DEFAULT FALSE,
+    auto_mode BOOLEAN NOT NULL DEFAULT FALSE,
+    min_moisture REAL NOT NULL DEFAULT 30.0,
+    max_moisture REAL NOT NULL DEFAULT 65.0,
     wifi_ssid VARCHAR(64),
     last_seen TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

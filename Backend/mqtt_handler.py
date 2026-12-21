@@ -14,6 +14,7 @@ load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 from database import (
     get_device,
     insert_reading,
+    create_pump_command,
     update_device_status,
     update_device_pump_state,
     update_pump_command_status,
@@ -49,6 +50,66 @@ _pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
 _last_sensor_ts = {}        # device_id -> monotonic timestamp
 _stale_warned = set()       # device_ids currently warned
 _known_devices = set()      # cache device_id da ton tai trong DB de giam tre Neon
+_device_cache = {}          # device_id -> {auto_mode, min_moisture, max_moisture, pump_state}
+_last_auto_cmd_ts = {}      # device_id -> monotonic timestamp (chong gui trung lenh auto)
+
+
+def sync_device_auto_cache(device_dict):
+    if not device_dict:
+        return
+    dev_id = device_dict["device_id"]
+    _known_devices.add(dev_id)
+    _device_cache[dev_id] = {
+        "auto_mode": bool(device_dict.get("auto_mode", False)),
+        "min_moisture": float(device_dict.get("min_moisture", 30.0)),
+        "max_moisture": float(device_dict.get("max_moisture", 65.0)),
+        "pump_state": bool(device_dict.get("pump_state", False)),
+    }
+
+
+def evaluate_auto_watering(device_id, soil):
+    dev = _device_cache.get(device_id)
+    if dev is None:
+        fresh = get_device(device_id)
+        if not fresh:
+            return
+        sync_device_auto_cache(fresh)
+        dev = _device_cache[device_id]
+
+    if not dev.get("auto_mode"):
+        return
+
+    min_m = float(dev.get("min_moisture", 30.0))
+    max_m = float(dev.get("max_moisture", 65.0))
+    pump_on = bool(dev.get("pump_state", False))
+
+    now = time.monotonic()
+    if now - _last_auto_cmd_ts.get(device_id, 0.0) < 10.0:
+        return
+
+    # Hysteresis 2 nguong: < min -> BAT bom, >= max -> TAT bom
+    target_state = None
+    if soil < min_m and not pump_on:
+        target_state = True
+    elif soil >= max_m and pump_on:
+        target_state = False
+
+    if target_state is None:
+        return
+
+    _last_auto_cmd_ts[device_id] = now
+    cmd_id = "a_" + uuid.uuid4().hex[:8]
+    try:
+        create_pump_command(cmd_id, device_id, None, target_state)
+        if not send_pump_command(device_id, cmd_id, target_state):
+            update_pump_command_status(cmd_id, "failed")
+        else:
+            print(
+                f"[AUTO] {device_id} soil={soil:.1f}% (min={min_m}%, max={max_m}%) "
+                f"-> {'BAT' if target_state else 'TAT'} ({cmd_id})"
+            )
+    except Exception as err:
+        print("[AUTO WATERING ERROR]", err)
 
 
 def set_socket_emitter(fn):
@@ -149,6 +210,7 @@ def on_message(client, userdata, msg):
 
             record = insert_reading(device_id, soil)
             _emit("sensor_update", record)
+            evaluate_auto_watering(device_id, soil)
             return
 
         # 3. NV9 & NV12: Phan hoi trang thai thuc cua may bom
@@ -163,6 +225,8 @@ def on_message(client, userdata, msg):
                 timer_entry[0].cancel()
 
             update_device_pump_state(device_id, state)
+            if device_id in _device_cache:
+                _device_cache[device_id]["pump_state"] = state
             if timer_entry:
                 update_pump_command_status(cmd_id, "ack")
 

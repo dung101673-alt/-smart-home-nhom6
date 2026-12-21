@@ -74,6 +74,11 @@ def init_database():
         with conn.cursor() as cur:
             cur.execute(sql)
 
+            # Tu dong bo sung cot che do tu dong (AUTO/Hysteresis) cho DB da ton tai
+            cur.execute("ALTER TABLE devices ADD COLUMN IF NOT EXISTS auto_mode BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE devices ADD COLUMN IF NOT EXISTS min_moisture REAL NOT NULL DEFAULT 30.0;")
+            cur.execute("ALTER TABLE devices ADD COLUMN IF NOT EXISTS max_moisture REAL NOT NULL DEFAULT 65.0;")
+
             # Khoi tao tai khoan Admin mac dinh neu chua co
             admin_user = os.getenv("DEFAULT_ADMIN_USER", "admin").strip()
             admin_pass = os.getenv("DEFAULT_ADMIN_PASS", "admin123")
@@ -211,7 +216,8 @@ def list_devices():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT device_id, name, status, pump_state, wifi_ssid, last_seen
+                SELECT device_id, name, status, pump_state, wifi_ssid, last_seen,
+                       auto_mode, min_moisture, max_moisture
                 FROM devices
                 ORDER BY device_id ASC;
                 """
@@ -224,7 +230,10 @@ def list_devices():
             "status": r[2],
             "pump_state": r[3],
             "wifi_ssid": r[4],
-            "last_seen": r[5].isoformat() if r[5] else None
+            "last_seen": r[5].isoformat() if r[5] else None,
+            "auto_mode": bool(r[6]),
+            "min_moisture": float(r[7]),
+            "max_moisture": float(r[8])
         }
         for r in rows
     ]
@@ -235,7 +244,8 @@ def get_device(device_id):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT device_id, name, status, pump_state, wifi_ssid, last_seen
+                SELECT device_id, name, status, pump_state, wifi_ssid, last_seen,
+                       auto_mode, min_moisture, max_moisture
                 FROM devices
                 WHERE device_id = %s;
                 """,
@@ -250,7 +260,10 @@ def get_device(device_id):
         "status": r[2],
         "pump_state": r[3],
         "wifi_ssid": r[4],
-        "last_seen": r[5].isoformat() if r[5] else None
+        "last_seen": r[5].isoformat() if r[5] else None,
+        "auto_mode": bool(r[6]),
+        "min_moisture": float(r[7]),
+        "max_moisture": float(r[8])
     }
 
 
@@ -259,10 +272,11 @@ def create_device(device_id, name):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO devices (device_id, name, status, pump_state)
-                VALUES (%s, %s, 'offline', FALSE)
+                INSERT INTO devices (device_id, name, status, pump_state, auto_mode, min_moisture, max_moisture)
+                VALUES (%s, %s, 'offline', FALSE, FALSE, 30.0, 65.0)
                 ON CONFLICT (device_id) DO NOTHING
-                RETURNING device_id, name, status, pump_state, wifi_ssid, last_seen;
+                RETURNING device_id, name, status, pump_state, wifi_ssid, last_seen,
+                          auto_mode, min_moisture, max_moisture;
                 """,
                 (device_id, name)
             )
@@ -276,7 +290,40 @@ def create_device(device_id, name):
         "status": r[2],
         "pump_state": r[3],
         "wifi_ssid": r[4],
-        "last_seen": r[5].isoformat() if r[5] else None
+        "last_seen": r[5].isoformat() if r[5] else None,
+        "auto_mode": bool(r[6]),
+        "min_moisture": float(r[7]),
+        "max_moisture": float(r[8])
+    }
+
+
+def update_device_auto_config(device_id, auto_mode, min_moisture, max_moisture):
+    with db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE devices
+                SET auto_mode = %s, min_moisture = %s, max_moisture = %s
+                WHERE device_id = %s
+                RETURNING device_id, name, status, pump_state, wifi_ssid, last_seen,
+                          auto_mode, min_moisture, max_moisture;
+                """,
+                (bool(auto_mode), float(min_moisture), float(max_moisture), device_id)
+            )
+            r = cur.fetchone()
+        conn.commit()
+    if not r:
+        return None
+    return {
+        "device_id": r[0],
+        "name": r[1],
+        "status": r[2],
+        "pump_state": r[3],
+        "wifi_ssid": r[4],
+        "last_seen": r[5].isoformat() if r[5] else None,
+        "auto_mode": bool(r[6]),
+        "min_moisture": float(r[7]),
+        "max_moisture": float(r[8])
     }
 
 
@@ -473,7 +520,7 @@ def list_pump_commands(device_id, limit=20):
         {
             "cmd_id": r[0],
             "device_id": r[1],
-            "username": r[2] or "system",
+            "username": r[2] or ("AUTO" if str(r[0]).startswith("a_") else "system"),
             "state": r[3],
             "status": r[4],
             "created_at": r[5].isoformat()
