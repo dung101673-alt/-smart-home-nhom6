@@ -25,6 +25,8 @@ let currentDeviceId = null;
 let socket = null;
 let soilChart = null;
 let readingsCache = [];
+let lastSocketSensorAt = 0;
+let fallbackPollTimer = null;
 
 // ============================================================
 // 1. API HELPER (GUI KEM SESSION COOKIE)
@@ -86,6 +88,15 @@ async function onLoggedIn(user) {
     initChart();
     await loadDevices();
     connectSocket();
+
+    if (fallbackPollTimer) clearInterval(fallbackPollTimer);
+    fallbackPollTimer = setInterval(() => {
+        if (!currentUser || !currentDeviceId) return;
+        // Neu qua 6 giay khong nhan sensor_update qua Socket, tu dong dong bo lai tu DB
+        if (Date.now() - lastSocketSensorAt > 6000) {
+            refreshCurrentDevice().catch(() => {});
+        }
+    }, 5000);
 }
 
 $("loginForm").addEventListener("submit", async (e) => {
@@ -277,6 +288,7 @@ function connectSocket() {
 
     socket.on("sensor_update", (record) => {
         if (record.device_id !== currentDeviceId) return;
+        lastSocketSensorAt = Date.now();
         hideWarning();
         renderSoil(record.soil_moisture, record.recorded_at);
         readingsCache.unshift(record);

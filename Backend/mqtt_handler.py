@@ -32,6 +32,7 @@ STALE_SENSOR_SEC = 30.0
 
 _emit_fn = None
 _started = False
+_last_mqtt_error = None
 _lock = threading.Lock()
 _pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
 _pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
@@ -57,17 +58,28 @@ def _emit(event_name, payload):
 # ============================================================
 
 def on_connect(client, userdata, flags, reason_code, properties):
+    global _last_mqtt_error
     if reason_code == 0:
+        _last_mqtt_error = None
         print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
         client.subscribe("btl/+/sensor")
         client.subscribe("btl/+/pump/state")
         client.subscribe("btl/+/wifi/result")
         client.subscribe("btl/+/status")
     else:
+        _last_mqtt_error = f"connect_failed:{reason_code}"
         print("[MQTT] Connection failed:", reason_code)
 
 
+def on_connect_fail(client, userdata):
+    global _last_mqtt_error
+    _last_mqtt_error = f"tcp_connect_failed:{MQTT_HOST}:{MQTT_PORT}"
+    print(f"[MQTT] Connect fail (TCP/TLS): {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
+
+
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
+    global _last_mqtt_error
+    _last_mqtt_error = f"disconnected:{reason_code}"
     print("[MQTT] Disconnected:", reason_code)
 
 
@@ -179,6 +191,7 @@ client = mqtt.Client(
     client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}"
 )
 client.on_connect = on_connect
+client.on_connect_fail = on_connect_fail
 client.on_disconnect = on_disconnect
 client.on_message = on_message
 client.reconnect_delay_set(min_delay=1, max_delay=30)
@@ -225,6 +238,17 @@ def start_mqtt():
 
 def is_mqtt_connected():
     return client.is_connected()
+
+
+def get_mqtt_debug_info():
+    return {
+        "host": MQTT_HOST,
+        "port": MQTT_PORT,
+        "tls": MQTT_USE_TLS,
+        "has_auth": bool(MQTT_USERNAME),
+        "connected": client.is_connected(),
+        "last_error": _last_mqtt_error
+    }
 
 
 # ============================================================

@@ -31,6 +31,7 @@ from database import (
 from mqtt_handler import (
     start_mqtt,
     is_mqtt_connected,
+    get_mqtt_debug_info,
     set_socket_emitter,
     send_pump_command,
     send_wifi_change_command
@@ -123,7 +124,8 @@ def health():
     return jsonify({
         "success": True,
         "system": "SMART GARDEN IOT",
-        "mqtt_connected": is_mqtt_connected()
+        "mqtt_connected": is_mqtt_connected(),
+        "mqtt": get_mqtt_debug_info()
     }), 200
 
 
