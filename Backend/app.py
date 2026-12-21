@@ -129,6 +129,36 @@ def health():
     }), 200
 
 
+@app.route("/api/mqtt-test", methods=["GET"])
+def mqtt_network_test():
+    import socket as _sock
+    import ssl as _ssl
+    import time as _time
+    info = get_mqtt_debug_info()
+    host = info["host"]
+    port = info["port"]
+    out = {"host": host, "port": port, "tls": info["tls"], "steps": []}
+    t0 = _time.monotonic()
+    try:
+        ip = _sock.gethostbyname(host)
+        out["steps"].append(f"dns_ok:{ip} ({round(_time.monotonic()-t0,2)}s)")
+        s = _sock.create_connection((ip, port), timeout=5)
+        out["steps"].append(f"tcp_ok ({round(_time.monotonic()-t0,2)}s)")
+        if info["tls"]:
+            ctx = _ssl.create_default_context()
+            ss = ctx.wrap_socket(s, server_hostname=host)
+            out["steps"].append(f"tls_ok:{ss.version()} ({round(_time.monotonic()-t0,2)}s)")
+            ss.close()
+        else:
+            s.close()
+        out["ok"] = True
+    except Exception as e:
+        out["ok"] = False
+        out["error"] = f"{type(e).__name__}: {e}"
+        out["elapsed"] = round(_time.monotonic() - t0, 2)
+    return jsonify(out), 200
+
+
 # ============================================================
 # AUTH API (NV6)
 # ============================================================
