@@ -1,14 +1,11 @@
 import json
 import os
+import ssl
 import threading
 import time
 import uuid
-from pathlib import Path
 
 import paho.mqtt.client as mqtt
-from dotenv import load_dotenv
-
-load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 
 from database import (
     get_device,
@@ -19,23 +16,18 @@ from database import (
     update_wifi_request_status
 )
 
-MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io").strip()
-MQTT_PORT = int(os.getenv("MQTT_PORT", "8084").strip() or "8084")
-MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "true").strip().lower() == "true"
-MQTT_TRANSPORT = os.getenv("MQTT_TRANSPORT", "websockets" if MQTT_PORT in (8083, 8084, 443) else "tcp").strip().lower()
-MQTT_WS_PATH = os.getenv("MQTT_WS_PATH", "/mqtt").strip()
-MQTT_USERNAME = os.getenv("MQTT_USERNAME", "").strip()
-MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "").strip()
+MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "false").strip().lower() == "true"
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
 
 PUMP_TIMEOUT_SEC = 5.0
 WIFI_TIMEOUT_SEC = 90.0
 STALE_SENSOR_SEC = 30.0
 
 _emit_fn = None
-_started_pid = None
-_mqtt_thread = None
-_mqtt_stage = "init"
-_last_mqtt_error = None
+_started = False
 _lock = threading.Lock()
 _pending_pump_timers = {}   # cmdId -> (Timer, device_id, state)
 _pending_wifi_timers = {}   # cmdId -> (Timer, device_id, ssid)
@@ -61,30 +53,17 @@ def _emit(event_name, payload):
 # ============================================================
 
 def on_connect(client, userdata, flags, reason_code, properties):
-    global _last_mqtt_error, _mqtt_stage
     if reason_code == 0:
-        _last_mqtt_error = None
-        _mqtt_stage = "connected"
-        print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS})")
+        print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
         client.subscribe("btl/+/sensor")
         client.subscribe("btl/+/pump/state")
         client.subscribe("btl/+/wifi/result")
         client.subscribe("btl/+/status")
     else:
-        _mqtt_stage = "connect_failed"
-        _last_mqtt_error = f"connect_failed:{reason_code}"
         print("[MQTT] Connection failed:", reason_code)
 
 
-def on_connect_fail(client, userdata):
-    global _last_mqtt_error
-    _last_mqtt_error = f"tcp_connect_failed:{MQTT_HOST}:{MQTT_PORT}"
-    print(f"[MQTT] Connect fail (TCP/TLS): {MQTT_HOST}:{MQTT_PORT} (TLS={MQTT_USE_TLS})")
-
-
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
-    global _last_mqtt_error
-    _last_mqtt_error = f"disconnected:{reason_code}"
     print("[MQTT] Disconnected:", reason_code)
 
 
@@ -193,24 +172,18 @@ def on_message(client, userdata, msg):
 
 client = mqtt.Client(
     callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-    client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}",
-    transport=MQTT_TRANSPORT
+    client_id=f"smart-garden-backend-{uuid.uuid4().hex[:8]}"
 )
 client.on_connect = on_connect
-client.on_connect_fail = on_connect_fail
 client.on_disconnect = on_disconnect
 client.on_message = on_message
 client.reconnect_delay_set(min_delay=1, max_delay=30)
-
-if MQTT_TRANSPORT == "websockets":
-    client.ws_set_options(path=MQTT_WS_PATH)
 
 if MQTT_USERNAME:
     client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 
 if MQTT_USE_TLS:
-    # Dung cau hinh TLS mac dinh chuan cua Python 3.12 (tuong thich ca EMQX Cloud & broker.emqx.io)
-    client.tls_set()
+    client.tls_set(cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
 
 
 def _stale_sensor_loop():
@@ -227,75 +200,22 @@ def _stale_sensor_loop():
                 })
 
 
-def _mqtt_runner():
-    global _last_mqtt_error, _mqtt_stage
-    while True:
-        try:
-            _mqtt_stage = "connecting"
-            print(
-                f"[MQTT] Connecting to {MQTT_HOST}:{MQTT_PORT} "
-                f"(transport={MQTT_TRANSPORT}, TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})..."
-            )
-            rc = client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
-            _mqtt_stage = f"loop_running(rc={rc})"
-            client.loop_forever()
-        except Exception as err:
-            _mqtt_stage = "error"
-            _last_mqtt_error = f"{type(err).__name__}: {err}"
-            print("[MQTT RUNNER ERROR]", _last_mqtt_error)
-            time.sleep(5)
-
-
 def start_mqtt():
-    global _started_pid, _mqtt_thread
-    pid = os.getpid()
-    with _lock:
-        if _started_pid == pid and _mqtt_thread is not None and _mqtt_thread.is_alive():
-            return
-        try:
-            _mqtt_thread = threading.Thread(target=_mqtt_runner, daemon=True)
-            _mqtt_thread.start()
-
-            stale_thread = threading.Thread(target=_stale_sensor_loop, daemon=True)
-            stale_thread.start()
-
-            _started_pid = pid
-            print(f"[MQTT] Background runner started in PID={pid}.")
-        except Exception as err:
-            print("[MQTT START ERROR]", err)
-
-
-def ensure_mqtt_running():
-    if _started_pid != os.getpid() or _mqtt_thread is None or not _mqtt_thread.is_alive():
-        start_mqtt()
+    global _started
+    if _started:
+        return
+    try:
+        client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
+        client.loop_start()
+        t = threading.Thread(target=_stale_sensor_loop, daemon=True)
+        t.start()
+        _started = True
+        print("[MQTT] Async handler & stale-sensor monitor started.")
+    except Exception as err:
+        print("[MQTT START ERROR]", err)
 
 
 def is_mqtt_connected():
-    ensure_mqtt_running()
-    return client.is_connected()
-
-
-def get_mqtt_debug_info():
-    ensure_mqtt_running()
-    return {
-        "host": MQTT_HOST,
-        "port": MQTT_PORT,
-        "transport": MQTT_TRANSPORT,
-        "tls": MQTT_USE_TLS,
-        "has_auth": bool(MQTT_USERNAME),
-        "pid": os.getpid(),
-        "thread_alive": bool(_mqtt_thread and _mqtt_thread.is_alive()),
-        "stage": _mqtt_stage,
-        "connected": client.is_connected(),
-        "last_error": _last_mqtt_error
-    }
-
-
-def _wait_connected(timeout=3.0):
-    ensure_mqtt_running()
-    deadline = time.monotonic() + timeout
-    while not client.is_connected() and time.monotonic() < deadline:
-        time.sleep(0.1)
     return client.is_connected()
 
 
@@ -319,7 +239,7 @@ def _on_pump_timeout(cmd_id, device_id, state):
 
 
 def send_pump_command(device_id, cmd_id, state):
-    if not _wait_connected():
+    if not client.is_connected():
         return False
 
     payload = json.dumps({"cmdId": cmd_id, "state": 1 if state else 0})
@@ -352,7 +272,7 @@ def _on_wifi_timeout(cmd_id, device_id, ssid):
 
 
 def send_wifi_change_command(device_id, cmd_id, ssid, password):
-    if not _wait_connected():
+    if not client.is_connected():
         return False
 
     payload = json.dumps({"cmdId": cmd_id, "ssid": ssid, "pass": password})
