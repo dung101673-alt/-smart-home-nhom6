@@ -61,7 +61,7 @@ ALLOWED_ORIGINS = [
     "http://127.0.0.1:5000",
     "http://localhost:5000"
 ]
-CORS(app, supports_credentials=True, origins=ALLOWED_ORIGINS)
+CORS(app, supports_credentials=True, origins=ALLOWED_ORIGINS, max_age=86400)
 
 socketio = SocketIO(
     app,

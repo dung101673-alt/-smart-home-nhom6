@@ -26,6 +26,8 @@ let socket = null;
 let soilChart = null;
 let readingsCache = [];
 let lastSocketSensorAt = 0;
+let lastStatsFetchAt = 0;
+let isRefreshingDevice = false;
 let fallbackPollTimer = null;
 
 // ============================================================
@@ -33,10 +35,14 @@ let fallbackPollTimer = null;
 // ============================================================
 
 async function api(url, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+    }
     const res = await fetch(`${API_BASE_URL}${url}`, {
         credentials: "include",
-        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-        ...options
+        ...options,
+        headers
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -91,12 +97,12 @@ async function onLoggedIn(user) {
 
     if (fallbackPollTimer) clearInterval(fallbackPollTimer);
     fallbackPollTimer = setInterval(() => {
-        if (!currentUser || !currentDeviceId) return;
-        // Neu qua 6 giay khong nhan sensor_update qua Socket, tu dong dong bo lai tu DB
-        if (Date.now() - lastSocketSensorAt > 6000) {
+        if (!currentUser || !currentDeviceId || isRefreshingDevice) return;
+        // Neu qua 15 giay khong nhan sensor_update qua Socket, tu dong dong bo lai tu DB
+        if (Date.now() - lastSocketSensorAt > 15000) {
             refreshCurrentDevice().catch(() => {});
         }
-    }, 5000);
+    }, 15000);
 }
 
 $("loginForm").addEventListener("submit", async (e) => {
@@ -144,29 +150,35 @@ async function loadDevices() {
 }
 
 async function refreshCurrentDevice() {
-    if (!currentDeviceId) return;
-    hideWarning();
+    if (!currentDeviceId || isRefreshingDevice) return;
+    isRefreshingDevice = true;
+    try {
+        hideWarning();
 
-    const [latestRes, statsRes, cmdRes] = await Promise.all([
-        api(`/api/devices/${currentDeviceId}/latest`),
-        api(`/api/devices/${currentDeviceId}/readings?range=${$("rangeSelect").value}&limit=60`),
-        api(`/api/devices/${currentDeviceId}/commands`)
-    ]);
+        const [latestRes, statsRes, cmdRes] = await Promise.all([
+            api(`/api/devices/${currentDeviceId}/latest`),
+            api(`/api/devices/${currentDeviceId}/readings?range=${$("rangeSelect").value}&limit=60`),
+            api(`/api/devices/${currentDeviceId}/commands`)
+        ]);
 
-    renderDeviceMeta(latestRes.device);
-    if (latestRes.reading) {
-        renderSoil(latestRes.reading.soil_moisture, latestRes.reading.recorded_at);
-    } else {
-        $("soilValue").textContent = "--";
-        $("soilBar").style.width = "0%";
-        $("lastUpdate").textContent = "Chưa có dữ liệu";
+        renderDeviceMeta(latestRes.device);
+        if (latestRes.reading) {
+            renderSoil(latestRes.reading.soil_moisture, latestRes.reading.recorded_at);
+        } else {
+            $("soilValue").textContent = "--";
+            $("soilBar").style.width = "0%";
+            $("lastUpdate").textContent = "Chưa có dữ liệu";
+        }
+
+        readingsCache = statsRes.data || [];
+        renderStats(statsRes.stats);
+        renderChart();
+        renderReadingsTable();
+        renderCommandsTable(cmdRes.data || []);
+        lastStatsFetchAt = Date.now();
+    } finally {
+        isRefreshingDevice = false;
     }
-
-    readingsCache = statsRes.data || [];
-    renderStats(statsRes.stats);
-    renderChart();
-    renderReadingsTable();
-    renderCommandsTable(cmdRes.data || []);
 }
 
 $("deviceSelect").addEventListener("change", () => {
@@ -282,8 +294,14 @@ function connectSocket() {
         withCredentials: true
     });
 
-    // MỚI: mỗi lần kết nối hoặc nối lại thì tải bù dữ liệu
-    socket.on("connect", () => loadDevices().catch(console.error));
+    // Chi tai bu du lieu khi Socket reconnect sau khi mat ket noi (tranh goi lap luc moi dang nhap)
+    let hasConnectedOnce = false;
+    socket.on("connect", () => {
+        if (hasConnectedOnce) {
+            refreshCurrentDevice().catch(console.error);
+        }
+        hasConnectedOnce = true;
+    });
     socket.on("connect_error", (e) => console.error("Socket lỗi:", e.message));
 
     socket.on("sensor_update", (record) => {
@@ -296,14 +314,17 @@ function connectSocket() {
         renderChart();
         renderReadingsTable();
 
-        // MỚI: có dữ liệu nghĩa là thiết bị đang Online
+        // Co du lieu nghia la thiet bi dang Online
         $("deviceStatusBadge").textContent = "Online";
         $("deviceStatusBadge").className = "badge online";
 
-        // MỚI: cập nhật Min / TB / Max / Số mẫu
-        api(`/api/devices/${currentDeviceId}/readings?range=${$("rangeSelect").value}&limit=1`)
-            .then((r) => renderStats(r.stats))
-            .catch(console.error);
+        // Cap nhat thong ke toi da 30 giay/lan de khong gay qua tai server Render
+        if (Date.now() - lastStatsFetchAt > 30000) {
+            lastStatsFetchAt = Date.now();
+            api(`/api/devices/${currentDeviceId}/readings?range=${$("rangeSelect").value}&limit=1`)
+                .then((r) => renderStats(r.stats))
+                .catch(console.error);
+        }
     });
 
     socket.on("pump_update", (data) => {
