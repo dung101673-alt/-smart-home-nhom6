@@ -18,7 +18,7 @@
 
 // Da so Module Relay 2 Kenh 5V la Active-LOW (LOW = BAT, HIGH = TAT).
 // Neu Relay cua ban la Active-HIGH, doi thanh false.
-#define RELAY_ACTIVE_LOW false
+#define RELAY_ACTIVE_LOW true
 
 // Hieu chuan gia tri Analog cam bien do am dat (0..1023):
 // Dat kho hoan toan ~ 1000, ngam nuoc ~ 300 (co the tinh chinh theo cam bien thuc te)
