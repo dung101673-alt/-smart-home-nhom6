@@ -4,8 +4,12 @@ import ssl
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import paho.mqtt.client as mqtt
+from dotenv import load_dotenv
+
+load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 
 from database import (
     get_device,
@@ -16,11 +20,11 @@ from database import (
     update_wifi_request_status
 )
 
-MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io")
-MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_HOST = os.getenv("MQTT_HOST", "broker.emqx.io").strip()
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883").strip() or "1883")
 MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "false").strip().lower() == "true"
-MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
-MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "").strip()
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "").strip()
 
 PUMP_TIMEOUT_SEC = 5.0
 WIFI_TIMEOUT_SEC = 90.0
@@ -205,6 +209,10 @@ def start_mqtt():
     if _started:
         return
     try:
+        print(
+            f"[MQTT] Starting async connect to {MQTT_HOST}:{MQTT_PORT} "
+            f"(TLS={MQTT_USE_TLS}, auth={'yes' if MQTT_USERNAME else 'no'})"
+        )
         client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
         client.loop_start()
         t = threading.Thread(target=_stale_sensor_loop, daemon=True)
